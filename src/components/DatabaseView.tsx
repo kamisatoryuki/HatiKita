@@ -6,6 +6,7 @@ import {
   AlertCircle,
   Copy,
   Check,
+  Table2,
 } from "lucide-react";
 import { DbStatus } from "../types/journal";
 
@@ -14,8 +15,44 @@ interface DatabaseViewProps {
   onRefresh: () => void;
 }
 
+const HATIKITA_SCHEMA_TABLES = [
+  {
+    name: "journal_entries",
+    desc: "Catatan harian utama (entry_date, journal_content, mood_score, is_pinned)",
+  },
+  {
+    name: "journal_prompts",
+    desc: "Katalog pemantik penulisan (Guided Journaling) aktif",
+  },
+  {
+    name: "journal_entry_prompts",
+    desc: "Relasi 1-ke-1 catatan dengan pemantik yang dipakai",
+  },
+  {
+    name: "journal_entry_context",
+    desc: "Life Context Tracker (tidur, energi, stres 1–5, aktivitas, catatan)",
+  },
+  {
+    name: "personal_milestones",
+    desc: "Daftar pencapaian pribadi dan tautan opsional ke jurnal",
+  },
+  {
+    name: "gratitude_items",
+    desc: "Butir rasa syukur terurut per catatan harian",
+  },
+  {
+    name: "ai_insights",
+    desc: "Arsip refleksi AI, pola suasana hati, dan ringkasan periode tersimpan",
+  },
+  {
+    name: "app_security_settings",
+    desc: "Pengaturan PIN lock singleton berbasis PBKDF2-SHA256 hash & salt",
+  },
+];
+
 export const DatabaseView: React.FC<DatabaseViewProps> = ({ dbStatus, onRefresh }) => {
   const [copiedSql, setCopiedSql] = useState(false);
+  const detectedSet = new Set(dbStatus?.tablesDetected || []);
 
   const handleCopySql = () => {
     if (!dbStatus?.sqlCode) return;
@@ -35,10 +72,10 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({ dbStatus, onRefresh 
             </div>
             <div>
               <h2 className="font-serif-diary text-lg font-semibold text-[#24201C] dark:text-[#EFE9DF]">
-                Integrasi Neon DB (PostgreSQL & Data API REST)
+                Integrasi Neon PostgreSQL (HatiKita Relasional)
               </h2>
               <p className="text-xs text-[#6F665A] dark:text-[#9B9082] mt-0.5">
-                Tabel tunggal berisi tanggal, isi jurnal, dan skor suasana hati pengguna.
+                Menyimpan catatan harian, konteks keseharian, rasa syukur, pencapaian, insight AI, dan PIN terenkripsi di Neon DB.
               </p>
             </div>
           </div>
@@ -72,12 +109,12 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({ dbStatus, onRefresh 
                   ? dbStatus.mode === "rest"
                     ? "Terhubung ke Neon Data API (REST)"
                     : "Terhubung ke Neon PostgreSQL"
-                  : "Menggunakan Penyimpanan localStorage Browser"}
+                  : "Menggunakan Penyimpanan Lokal Sementara"}
               </div>
               <p className="text-xs opacity-90 leading-relaxed">
                 {dbStatus.connected
                   ? dbStatus.message
-                  : "Neon DB belum terhubung (memerlukan token/kredensial di Secrets), sehingga seluruh catatan diary, foto, dan skor mood Anda disimpan otomatis secara lokal di browser (localStorage)."}
+                  : "Neon DB belum terhubung, sehingga catatan disimpan sementara di browser (localStorage)."}
               </p>
               {dbStatus.restEndpoint && (
                 <div className="pt-1 text-xs font-mono text-[#1D3557] dark:text-[#8FB3E8] break-all">
@@ -88,62 +125,73 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({ dbStatus, onRefresh 
           </div>
         )}
 
-        {/* SQL Code Block */}
-        <div className="space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <h3 className="text-sm font-semibold text-[#24201C] dark:text-[#EFE9DF]">
-              Kode SQL Pembuatan Tabel (Neon SQL Editor)
-            </h3>
-            <button
-              type="button"
-              onClick={handleCopySql}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#EFE9DD] hover:bg-[#E4DCCB] dark:bg-[#2A252E] dark:hover:bg-[#352F3A] text-[#24201C] dark:text-[#EFE9DF] rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0"
-            >
-              {copiedSql ? (
-                <Check className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" />
-              ) : (
-                <Copy className="w-3.5 h-3.5" />
-              )}
-              <span>{copiedSql ? "Disalin" : "Salin SQL"}</span>
-            </button>
-          </div>
+        {/* SQL Reference Block */}
+        {dbStatus?.sqlCode && (
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-[#24201C] dark:text-[#EFE9DF]">
+                Referensi Skema Database Aktif
+              </h3>
+              <button
+                type="button"
+                onClick={handleCopySql}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#EFE9DD] hover:bg-[#E4DCCB] dark:bg-[#2A252E] dark:hover:bg-[#352F3A] text-[#24201C] dark:text-[#EFE9DF] rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0"
+              >
+                {copiedSql ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" />
+                )}
+                <span>{copiedSql ? "Disalin" : "Salin Referensi"}</span>
+              </button>
+            </div>
 
-          <div className="bg-[#231F1B] dark:bg-[#131115] border border-transparent dark:border-[#2E2832] text-[#F5EFE6] p-4 rounded-lg font-mono text-xs overflow-x-auto leading-relaxed">
-            <pre>{dbStatus?.sqlCode}</pre>
+            <div className="bg-[#231F1B] dark:bg-[#131115] border border-transparent dark:border-[#2E2832] text-[#F5EFE6] p-4 rounded-lg font-mono text-xs overflow-x-auto leading-relaxed">
+              <pre>{dbStatus.sqlCode}</pre>
+            </div>
           </div>
-        </div>
+        )}
       </section>
 
-      {/* Schema Structure */}
+      {/* Verified 8 Relational Tables */}
       <section className="space-y-4 pt-6 border-t border-[#EAE3D5] dark:border-[#2E2832]">
-        <h3 className="font-serif-diary text-base font-semibold text-[#24201C] dark:text-[#EFE9DF]">
-          Struktur Tabel Tunggal
-        </h3>
-        <p className="text-xs text-[#6F665A] dark:text-[#9B9082]">
-          Tabel <code className="font-mono text-[#24201C] dark:text-[#EFE9DF]">journal_entries</code> menyimpan tiga kolom utama:
-        </p>
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="font-serif-diary text-base font-semibold text-[#24201C] dark:text-[#EFE9DF] flex items-center gap-2">
+            <Table2 className="w-4 h-4 text-[#1D3557] dark:text-[#8FB3E8]" />
+            <span>8 Tabel Relasional Neon PostgreSQL</span>
+          </h3>
+          {dbStatus?.tablesDetected && (
+            <span className="text-xs font-mono tabular-nums text-[#6F665A] dark:text-[#9B9082]">
+              {detectedSet.size} tabel terdeteksi
+            </span>
+          )}
+        </div>
+
         <div className="divide-y divide-[#EAE3D5] dark:divide-[#2E2832] border-y border-[#EAE3D5] dark:border-[#2E2832] text-sm">
-          <div className="py-3 flex items-center justify-between gap-4">
-            <div>
-              <div className="font-mono text-xs font-semibold text-[#24201C] dark:text-[#EFE9DF]">entry_date</div>
-              <div className="text-xs text-[#6F665A] dark:text-[#9B9082]">Tanggal catatan buku harian</div>
-            </div>
-            <span className="font-mono text-xs text-[#6F665A] dark:text-[#9B9082]">DATE NOT NULL</span>
-          </div>
-          <div className="py-3 flex items-center justify-between gap-4">
-            <div>
-              <div className="font-mono text-xs font-semibold text-[#24201C] dark:text-[#EFE9DF]">journal_content</div>
-              <div className="text-xs text-[#6F665A] dark:text-[#9B9082]">Isi curahan hati pribadi</div>
-            </div>
-            <span className="font-mono text-xs text-[#6F665A] dark:text-[#9B9082]">TEXT NOT NULL</span>
-          </div>
-          <div className="py-3 flex items-center justify-between gap-4">
-            <div>
-              <div className="font-mono text-xs font-semibold text-[#24201C] dark:text-[#EFE9DF]">mood_score</div>
-              <div className="text-xs text-[#6F665A] dark:text-[#9B9082]">Skor suasana hati hasil analisis AI (1–5)</div>
-            </div>
-            <span className="font-mono text-xs text-[#6F665A] dark:text-[#9B9082]">INT NOT NULL</span>
-          </div>
+          {HATIKITA_SCHEMA_TABLES.map((tbl) => {
+            const verified = detectedSet.has(tbl.name);
+            return (
+              <div key={tbl.name} className="py-3 flex items-center justify-between gap-4">
+                <div className="min-w-0">
+                  <div className="font-mono text-xs font-semibold text-[#24201C] dark:text-[#EFE9DF]">
+                    {tbl.name}
+                  </div>
+                  <div className="text-xs text-[#6F665A] dark:text-[#9B9082] mt-0.5">
+                    {tbl.desc}
+                  </div>
+                </div>
+                <span
+                  className={`font-mono text-[11px] whitespace-nowrap shrink-0 ${
+                    verified
+                      ? "text-emerald-700 dark:text-emerald-400"
+                      : "text-[#8E8477] dark:text-[#9B9082]"
+                  }`}
+                >
+                  {verified ? "Terverifikasi ✓" : dbStatus?.connected ? "Tidak terdeteksi" : "Lokal"}
+                </span>
+              </div>
+            );
+          })}
         </div>
       </section>
     </div>

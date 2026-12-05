@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { Quote, RefreshCw, ChevronDown, ChevronUp } from "lucide-react";
+import { apiFetch } from "../utils/apiClient";
 
 const DAILY_QUOTE_STORAGE_KEY = "hatikita_daily_quote_v1";
 
@@ -33,7 +34,7 @@ export const DailyQuoteBanner: React.FC = () => {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch("/api/ai/daily-quote", {
+      const res = await apiFetch("/api/ai/daily-quote", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ excludeQuote: exclude }),

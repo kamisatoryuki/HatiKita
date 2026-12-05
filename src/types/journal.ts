@@ -130,6 +130,67 @@ export const MOOD_META: Record<
   },
 };
 
+export interface JournalPrompt {
+  id: number;
+  slug: string;
+  title: string;
+  prompt_text: string;
+  category: string;
+  is_active: boolean;
+  created_at?: string;
+}
+
+export interface JournalEntryContext {
+  journal_entry_id?: number;
+  sleep_quality: number | null;
+  energy_level: number | null;
+  stress_level: number | null;
+  activities: string[];
+  notes: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface GratitudeItem {
+  id?: number;
+  journal_entry_id?: number;
+  item_text: string;
+  position: number;
+  created_at?: string;
+}
+
+export type AiInsightType =
+  | "mood_analysis"
+  | "reflection"
+  | "pattern_insight"
+  | "weekly_summary"
+  | "monthly_summary";
+
+export interface AiInsight {
+  id: number;
+  journal_entry_id: number | null;
+  insight_type: AiInsightType;
+  period_start: string | null;
+  period_end: string | null;
+  content: string;
+  model_name: string | null;
+  created_at: string;
+  entry_date?: string | null;
+  entry_title?: string | null;
+}
+
+export interface PersonalMilestone {
+  id: number;
+  title: string;
+  description: string | null;
+  milestone_date: string;
+  category: string;
+  journal_entry_id: number | null;
+  created_at?: string;
+  linked_entry_date?: string | null;
+  linked_entry_title?: string | null;
+}
+
 export interface JournalEntry {
   id: number;
   entry_date: string;
@@ -138,7 +199,57 @@ export interface JournalEntry {
   mood_score: number;
   mood_label?: string;
   mood_emoji?: string;
+  is_pinned?: boolean;
   created_at?: string;
+  context?: JournalEntryContext | null;
+  prompt?: {
+    id: number;
+    slug?: string;
+    title: string;
+    prompt_text: string;
+    category?: string;
+  } | null;
+  gratitude_items?: GratitudeItem[];
+}
+
+export interface SecurityStatus {
+  pin_enabled: boolean;
+  unlocked: boolean;
+  remaining_attempts: number;
+  locked_until_ms: number;
+  algorithm: string;
+}
+
+export interface PatternBucket {
+  bucket: string;
+  avg_mood: number;
+  count: number;
+}
+
+export interface ActivityMoodStat {
+  activity: string;
+  avg_mood: number;
+  count: number;
+}
+
+export interface MoodPatternSummary {
+  total_entries: number;
+  entries_with_context: number;
+  pinned_count: number;
+  gratitude_count: number;
+  overall_avg_mood: number | null;
+  by_sleep: PatternBucket[];
+  by_energy: PatternBucket[];
+  by_stress: PatternBucket[];
+  by_activity: ActivityMoodStat[];
+}
+
+export interface TimelineItem {
+  uid: string;
+  item_type: "journal" | "milestone";
+  date: string;
+  entry?: JournalEntry;
+  milestone?: PersonalMilestone;
 }
 
 export interface DbStatus {
@@ -148,6 +259,7 @@ export interface DbStatus {
   restStatus?: number;
   message: string;
   sqlCode: string;
+  tablesDetected?: string[];
 }
 
 export interface MonthlyTrendPoint {

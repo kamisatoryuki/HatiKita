@@ -1,47 +1,74 @@
-import React, { useState } from "react";
-import { Lock, Unlock, KeyRound, X } from "lucide-react";
-
-export const PIN_STORAGE_KEY = "hatikita_diary_pin_hash_v1";
-
-export async function hashPin(pin: string): Promise<string> {
-  if (typeof window !== "undefined" && window.crypto?.subtle) {
-    const encoder = new TextEncoder();
-    const data = encoder.encode(`hatikita-diary-salt:${pin}`);
-    const hashBuffer = await window.crypto.subtle.digest("SHA-256", data);
-    return Array.from(new Uint8Array(hashBuffer))
-      .map((b) => b.toString(16).padStart(2, "0"))
-      .join("");
-  }
-  return btoa(`hatikita-diary-salt:${pin}`);
-}
+import React, { useState, useEffect } from "react";
+import { Lock, Unlock, KeyRound, X, ShieldCheck, Loader2 } from "lucide-react";
+import { setSecuritySessionToken } from "../utils/apiClient";
 
 interface DiaryLockScreenProps {
-  storedHash: string;
-  onUnlock: () => void;
+  initialLockedUntilMs?: number;
+  initialRemainingAttempts?: number;
+  onUnlocked: () => void;
 }
 
-export const DiaryLockScreen: React.FC<DiaryLockScreenProps> = ({ storedHash, onUnlock }) => {
+export const DiaryLockScreen: React.FC<DiaryLockScreenProps> = ({
+  initialLockedUntilMs = 0,
+  initialRemainingAttempts = 5,
+  onUnlocked,
+}) => {
   const [pinInput, setPinInput] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
+  const [lockedUntilMs, setLockedUntilMs] = useState<number>(initialLockedUntilMs);
+  const [remainingAttempts, setRemainingAttempts] = useState<number>(initialRemainingAttempts);
+  const [countdownSec, setCountdownSec] = useState<number>(0);
+
+  useEffect(() => {
+    const updateTimer = () => {
+      if (lockedUntilMs > Date.now()) {
+        setCountdownSec(Math.ceil((lockedUntilMs - Date.now()) / 1000));
+      } else {
+        setCountdownSec(0);
+      }
+    };
+    updateTimer();
+    const timer = window.setInterval(updateTimer, 1000);
+    return () => window.clearInterval(timer);
+  }, [lockedUntilMs]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!pinInput.trim()) return;
+    if (!pinInput.trim() || countdownSec > 0) return;
     setChecking(true);
     setError(null);
     try {
-      const hashed = await hashPin(pinInput.trim());
-      if (hashed === storedHash) {
-        setPinInput("");
-        onUnlock();
-      } else {
-        setError("PIN tidak cocok. Silakan coba lagi.");
+      const res = await fetch("/api/security/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pin: pinInput.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        if (typeof data.locked_until_ms === "number") {
+          setLockedUntilMs(data.locked_until_ms);
+        }
+        if (typeof data.remaining_attempts === "number") {
+          setRemainingAttempts(data.remaining_attempts);
+        }
+        setError(data.error || "PIN tidak cocok. Silakan coba lagi.");
+        return;
       }
+
+      if (data.sessionToken) {
+        setSecuritySessionToken(data.sessionToken);
+      }
+      setPinInput("");
+      onUnlocked();
+    } catch {
+      setError("Gagal menghubungi server verifikasi PIN.");
     } finally {
       setChecking(false);
     }
   };
+
+  const isThrottled = countdownSec > 0;
 
   return (
     <div className="min-h-screen bg-[#EDE7DC] dark:bg-[#141215] flex items-center justify-center p-4 transition-colors duration-200">
@@ -59,7 +86,7 @@ export const DiaryLockScreen: React.FC<DiaryLockScreenProps> = ({ storedHash, on
               HatiKita
             </h1>
             <p className="text-xs text-[#D5C8B8] leading-relaxed">
-              Masukkan PIN pribadimu untuk membuka gembok dan membaca lembaran buku harian.
+              Masukkan PIN pribadimu untuk membuka gembok. Verifikasi dilakukan aman di server.
             </p>
           </div>
 
@@ -69,6 +96,7 @@ export const DiaryLockScreen: React.FC<DiaryLockScreenProps> = ({ storedHash, on
               inputMode="numeric"
               autoFocus
               maxLength={8}
+              disabled={isThrottled || checking}
               value={pinInput}
               onChange={(e) => {
                 setPinInput(e.target.value.replace(/\D/g, ""));
@@ -76,19 +104,38 @@ export const DiaryLockScreen: React.FC<DiaryLockScreenProps> = ({ storedHash, on
               }}
               placeholder="••••"
               aria-label="Masukkan PIN buku harian"
-              className="w-full text-center tracking-[0.6em] font-mono text-xl py-3 px-4 rounded-lg bg-[#3A2E23] border border-[#7D6853] text-[#FCFBF7] placeholder:text-[#8E7B67] focus:outline-none focus:border-[#E8D5B7]"
+              className="w-full text-center tracking-[0.6em] font-mono text-xl py-3 px-4 rounded-lg bg-[#3A2E23] border border-[#7D6853] text-[#FCFBF7] placeholder:text-[#8E7B67] focus:outline-none focus:border-[#E8D5B7] disabled:opacity-50"
               required
             />
 
-            {error && <p className="text-xs text-rose-300 font-medium">{error}</p>}
+            {isThrottled ? (
+              <p className="text-xs text-amber-300 font-mono tabular-nums">
+                Terlalu banyak percobaan salah. Tunggu {countdownSec} detik lagi.
+              </p>
+            ) : error ? (
+              <p className="text-xs text-rose-300 font-medium">{error}</p>
+            ) : remainingAttempts < 5 ? (
+              <p className="text-[11px] text-[#CBBBA6] font-mono tabular-nums">
+                Sisa percobaan: {remainingAttempts}
+              </p>
+            ) : null}
 
             <button
               type="submit"
-              disabled={checking || pinInput.length < 4}
+              disabled={checking || isThrottled || pinInput.length < 4}
               className="w-full py-2.5 px-4 rounded-lg bg-[#E8D5B7] hover:bg-[#DFC7A3] text-[#2B2219] text-sm font-semibold transition-colors inline-flex items-center justify-center gap-2 disabled:opacity-50"
             >
-              <Unlock className="w-4 h-4" />
-              <span>{checking ? "Memeriksa..." : "Buka Buku Harian"}</span>
+              {checking ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Memeriksa PIN...</span>
+                </>
+              ) : (
+                <>
+                  <Unlock className="w-4 h-4" />
+                  <span>Buka Buku Harian</span>
+                </>
+              )}
             </button>
           </form>
         </div>
@@ -99,17 +146,15 @@ export const DiaryLockScreen: React.FC<DiaryLockScreenProps> = ({ storedHash, on
 
 interface PinSettingsModalProps {
   hasPin: boolean;
-  storedHash: string | null;
   onClose: () => void;
-  onPinUpdated: (newHash: string | null) => void;
+  onPinStateChanged: (enabled: boolean) => void;
   onLockNow: () => void;
 }
 
 export const PinSettingsModal: React.FC<PinSettingsModalProps> = ({
   hasPin,
-  storedHash,
   onClose,
-  onPinUpdated,
+  onPinStateChanged,
   onLockNow,
 }) => {
   const [currentPin, setCurrentPin] = useState("");
@@ -121,14 +166,6 @@ export const PinSettingsModal: React.FC<PinSettingsModalProps> = ({
   const handleSavePin = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
-
-    if (hasPin && storedHash) {
-      const currentHashed = await hashPin(currentPin);
-      if (currentHashed !== storedHash) {
-        setError("PIN saat ini tidak sesuai.");
-        return;
-      }
-    }
 
     if (newPin.length < 4 || newPin.length > 8) {
       setError("PIN harus terdiri dari 4 hingga 8 digit angka.");
@@ -142,10 +179,26 @@ export const PinSettingsModal: React.FC<PinSettingsModalProps> = ({
 
     setSaving(true);
     try {
-      const newHash = await hashPin(newPin);
-      localStorage.setItem(PIN_STORAGE_KEY, newHash);
-      onPinUpdated(newHash);
+      const res = await fetch("/api/security/pin", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          currentPin: hasPin ? currentPin.trim() : undefined,
+          newPin: newPin.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error || "Gagal menyimpan PIN.");
+        return;
+      }
+      if (data.sessionToken) {
+        setSecuritySessionToken(data.sessionToken);
+      }
+      onPinStateChanged(true);
       onClose();
+    } catch {
+      setError("Gagal menghubungi server keamanan.");
     } finally {
       setSaving(false);
     }
@@ -153,15 +206,30 @@ export const PinSettingsModal: React.FC<PinSettingsModalProps> = ({
 
   const handleRemovePin = async () => {
     setError(null);
-    if (!storedHash) return;
-    const currentHashed = await hashPin(currentPin);
-    if (currentHashed !== storedHash) {
+    if (currentPin.trim().length < 4) {
       setError("Masukkan PIN saat ini untuk menonaktifkan gembok.");
       return;
     }
-    localStorage.removeItem(PIN_STORAGE_KEY);
-    onPinUpdated(null);
-    onClose();
+    setSaving(true);
+    try {
+      const res = await fetch("/api/security/pin", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ currentPin: currentPin.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error || "Gagal menghapus PIN.");
+        return;
+      }
+      setSecuritySessionToken(null);
+      onPinStateChanged(false);
+      onClose();
+    } catch {
+      setError("Gagal menghubungi server keamanan.");
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -171,7 +239,7 @@ export const PinSettingsModal: React.FC<PinSettingsModalProps> = ({
           <div className="flex items-center gap-2">
             <KeyRound className="w-4 h-4 text-[#1D3557] dark:text-[#8FB3E8]" />
             <h3 className="font-serif-diary text-lg font-semibold text-[#24201C] dark:text-[#EFE9DF]">
-              Gembok Buku Harian (PIN)
+              Gembok Buku Harian (PIN Server)
             </h3>
           </div>
           <button
@@ -184,11 +252,14 @@ export const PinSettingsModal: React.FC<PinSettingsModalProps> = ({
           </button>
         </div>
 
-        <p className="text-xs text-[#6F665A] dark:text-[#9B9082] leading-relaxed">
-          {hasPin
-            ? "Gembok buku harian aktif. Anda dapat mengunci buku sekarang, mengganti PIN, atau menghapus kunci."
-            : "Pasang PIN 4–8 digit angka agar isi curhatmu tetap terlindungi saat perangkat digunakan orang lain."}
-        </p>
+        <div className="p-3 rounded-lg bg-[#F5F0E6] dark:bg-[#262129] border border-[#E4DCCB] dark:border-[#362F3B] flex items-start gap-2.5 text-xs text-[#4F473E] dark:text-[#C8BEB0]">
+          <ShieldCheck className="w-4 h-4 text-[#2D6A4F] dark:text-[#74C69D] shrink-0 mt-0.5" />
+          <p className="leading-relaxed">
+            {hasPin
+              ? "PIN tersimpan terenkripsi (PBKDF2-SHA256 + salt acak) di Neon DB dengan pembatasan percobaan gagal."
+              : "Pasang PIN 4–8 digit angka. PIN disimpan sebagai hash & salt di database sehingga tidak dapat dibaca sebagai teks biasa."}
+          </p>
+        </div>
 
         {hasPin && (
           <button
@@ -261,10 +332,11 @@ export const PinSettingsModal: React.FC<PinSettingsModalProps> = ({
             {hasPin ? (
               <button
                 type="button"
+                disabled={saving}
                 onClick={handleRemovePin}
-                className="px-3 py-2 rounded-lg border border-rose-200 dark:border-rose-900/60 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-xs font-medium transition-colors"
+                className="px-3 py-2 rounded-lg border border-rose-200 dark:border-rose-900/60 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-xs font-medium transition-colors disabled:opacity-50"
               >
-                Hapus PIN
+                Nonaktifkan PIN
               </button>
             ) : (
               <span />

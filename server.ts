@@ -6,6 +6,19 @@ import pkg from "pg";
 const { Pool } = pkg;
 import { GoogleGenAI, Type } from "@google/genai";
 import dotenv from "dotenv";
+import {
+  PIN_ALGORITHM,
+  extractBearerToken,
+  getPinThrottleState,
+  hashPinServer,
+  isValidPinFormat,
+  isValidUnlockToken,
+  issueUnlockToken,
+  recordFailedPinAttempt,
+  resetPinAttempts,
+  revokeUnlockToken,
+  verifyPinServer,
+} from "./server/pinSecurity.ts";
 
 dotenv.config();
 
@@ -34,13 +47,44 @@ function getValidatedNeonRestUrl(): string {
 const neonRestUrl = getValidatedNeonRestUrl();
 const neonRestToken = process.env.NEON_REST_API_TOKEN || "";
 
-// Initialize PostgreSQL (Neon DB) pool if DATABASE_URL is available
 let pool: pkg.Pool | null = null;
 if (process.env.DATABASE_URL) {
   pool = new Pool({
     connectionString: process.env.DATABASE_URL,
     ssl: { rejectUnauthorized: false },
   });
+}
+
+const EXPECTED_TABLES = [
+  "journal_entries",
+  "journal_prompts",
+  "journal_entry_prompts",
+  "journal_entry_context",
+  "personal_milestones",
+  "gratitude_items",
+  "ai_insights",
+  "app_security_settings",
+];
+
+let detectedTables: string[] = [];
+
+interface JournalEntryContextPayload {
+  journal_entry_id?: number;
+  sleep_quality: number | null;
+  energy_level: number | null;
+  stress_level: number | null;
+  activities: string[];
+  notes: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+interface GratitudeItemPayload {
+  id?: number;
+  journal_entry_id?: number;
+  item_text: string;
+  position: number;
+  created_at?: string;
 }
 
 interface JournalEntry {
@@ -51,7 +95,17 @@ interface JournalEntry {
   mood_score: number;
   mood_label?: string;
   mood_emoji?: string;
+  is_pinned: boolean;
   created_at: string;
+  context?: JournalEntryContextPayload | null;
+  prompt?: {
+    id: number;
+    slug?: string;
+    title: string;
+    prompt_text: string;
+    category?: string;
+  } | null;
+  gratitude_items?: GratitudeItemPayload[];
 }
 
 const MOOD_CATEGORY_DEFAULTS: Record<string, { score: number; emoji: string }> = {
@@ -69,6 +123,14 @@ const MOOD_CATEGORY_DEFAULTS: Record<string, { score: number; emoji: string }> =
   Terpuruk: { score: 1, emoji: "😭" },
 };
 
+const VALID_INSIGHT_TYPES = new Set([
+  "mood_analysis",
+  "reflection",
+  "pattern_insight",
+  "weekly_summary",
+  "monthly_summary",
+]);
+
 function scoreToDefaultEmoji(score: number): string {
   if (score >= 5) return "🥰";
   if (score === 4) return "😊";
@@ -85,6 +147,17 @@ function scoreToDefaultLabel(score: number): string {
   return "Terpuruk";
 }
 
+function formatPgDate(val: any): string {
+  if (!val) return "";
+  if (val instanceof Date) {
+    const y = val.getFullYear();
+    const m = String(val.getMonth() + 1).padStart(2, "0");
+    const d = String(val.getDate()).padStart(2, "0");
+    return `${y}-${m}-${d}`;
+  }
+  return String(val).split("T")[0];
+}
+
 function packServerJournalContent(
   htmlContent: string,
   meta: { title?: string; moodLabel?: string; moodEmoji?: string }
@@ -99,6 +172,8 @@ function packServerJournalContent(
   const json = JSON.stringify(payload).replace(/-->/g, "--\\u003e");
   return `<!--htk:${json}-->\n${cleanContent}`;
 }
+
+const customEmojiMap = new Map<number, string>();
 
 function unpackServerJournalRow(row: any): JournalEntry {
   const raw = String(row.journal_content || "");
@@ -122,51 +197,94 @@ function unpackServerJournalRow(row: any): JournalEntry {
 
   const score = Number(row.mood_score) || 3;
   const resolvedLabel = moodLabel || scoreToDefaultLabel(score);
-  const resolvedEmoji = moodEmoji || customEmojiMap.get(row.id) || scoreToDefaultEmoji(score);
+  const resolvedEmoji = moodEmoji || customEmojiMap.get(Number(row.id)) || scoreToDefaultEmoji(score);
 
   return {
-    id: row.id,
-    entry_date:
-      row.entry_date instanceof Date
-        ? row.entry_date.toISOString().split("T")[0]
-        : String(row.entry_date).split("T")[0],
+    id: Number(row.id),
+    entry_date: formatPgDate(row.entry_date),
     entry_title: title || row.entry_title || "",
     journal_content: htmlContent,
     mood_score: score,
     mood_label: resolvedLabel,
     mood_emoji: resolvedEmoji,
+    is_pinned: Boolean(row.is_pinned),
     created_at: row.created_at,
   };
 }
 
-// Empty initial store (no dummy data) when DB is not yet connected
-let memoryEntries: JournalEntry[] = [];
-
-// Keep track of custom analyzed emojis per entry ID during server lifetime
-const customEmojiMap = new Map<number, string>();
-
-async function initDb() {
-  if (!pool) return;
+function extractTitleFromRawContent(raw: string): string {
+  const match = String(raw || "").match(/^<!--htk:([\s\S]*?)-->/);
+  if (!match) return "";
   try {
-    const client = await pool.connect();
-    await client.query(`
-      CREATE TABLE IF NOT EXISTS journal_entries (
-        id SERIAL PRIMARY KEY,
-        entry_date DATE NOT NULL,
-        journal_content TEXT NOT NULL,
-        mood_score INT NOT NULL,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-      );
-    `);
-    client.release();
-    console.log("Neon DB table 'journal_entries' verified/created successfully.");
-  } catch (err) {
-    console.error("Failed to initialize Neon DB table:", err);
+    const parsed = JSON.parse(match[1]);
+    return typeof parsed.title === "string" ? parsed.title : "";
+  } catch {
+    return "";
   }
 }
-initDb();
 
-// Helper to call Neon Data API (PostgREST)
+// In-memory fallbacks when DATABASE_URL is not configured
+let memoryEntries: JournalEntry[] = [];
+let memoryPrompts = [
+  {
+    id: 1,
+    slug: "gratitude-highlight",
+    title: "Tiga Hal yang Disyukuri",
+    prompt_text: "Tiga hal kecil apa yang membuat harimu terasa lebih ringan atau patut disyukuri hari ini?",
+    category: "gratitude",
+    is_active: true,
+  },
+  {
+    id: 2,
+    slug: "evening-reflection",
+    title: "Refleksi Sebelum Tidur",
+    prompt_text: "Perasaan apa yang paling dominan hari ini, dan apa yang ingin kamu lepaskan sebelum beristirahat?",
+    category: "reflection",
+    is_active: true,
+  },
+  {
+    id: 3,
+    slug: "self-kindness",
+    title: "Pesan Lembut untuk Diri Sendiri",
+    prompt_text: "Jika sahabat terdekatmu mengalami hari sepertimu hari ini, kata-kata lembut apa yang akan kamu sampaikan kepadanya?",
+    category: "self_care",
+    is_active: true,
+  },
+];
+let memoryMilestones: any[] = [];
+let memoryInsights: any[] = [];
+let memorySecurity = {
+  pin_enabled: false,
+  pin_hash: null as string | null,
+  pin_salt: null as string | null,
+  pin_algorithm: PIN_ALGORITHM,
+};
+
+// Read-only inspection of the already-migrated public schema (never creates/alters/truncates tables)
+async function inspectPublicSchema(): Promise<string[]> {
+  if (!pool) return [];
+  try {
+    const res = await pool.query(
+      `SELECT table_name
+       FROM information_schema.tables
+       WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+       ORDER BY table_name`
+    );
+    detectedTables = res.rows.map((r: any) => String(r.table_name));
+    const missing = EXPECTED_TABLES.filter((t) => !detectedTables.includes(t));
+    if (missing.length === 0) {
+      console.log("Verified all 8 Neon PostgreSQL tables in public schema.");
+    } else {
+      console.warn("Detected public tables:", detectedTables, "| Missing:", missing);
+    }
+    return detectedTables;
+  } catch (err) {
+    console.error("Failed to inspect Neon DB schema:", err);
+    return [];
+  }
+}
+inspectPublicSchema();
+
 async function neonRestFetch(subPath: string, options: RequestInit = {}) {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
@@ -175,11 +293,10 @@ async function neonRestFetch(subPath: string, options: RequestInit = {}) {
   if (neonRestToken) {
     headers["Authorization"] = `Bearer ${neonRestToken}`;
   }
-  const response = await fetch(`${neonRestUrl}${subPath}`, {
+  return fetch(`${neonRestUrl}${subPath}`, {
     ...options,
     headers,
   });
-  return response;
 }
 
 async function isNeonRestReady(): Promise<{ ready: boolean; status: number; detail: string }> {
@@ -196,6 +313,72 @@ async function isNeonRestReady(): Promise<{ ready: boolean; status: number; deta
     };
   } catch (err: any) {
     return { ready: false, status: 0, detail: err.message || "Network error" };
+  }
+}
+
+function getClientThrottleKey(req: express.Request): string {
+  const fwd = req.headers["x-forwarded-for"];
+  const ip = typeof fwd === "string" ? fwd.split(",")[0].trim() : req.ip || "local";
+  return `pin:${ip}`;
+}
+
+async function getSecurityRow(): Promise<{
+  pin_enabled: boolean;
+  pin_hash: string | null;
+  pin_salt: string | null;
+  pin_algorithm: string;
+}> {
+  if (!pool) {
+    return memorySecurity;
+  }
+  const res = await pool.query(
+    `SELECT pin_enabled, pin_hash, pin_salt, pin_algorithm
+     FROM app_security_settings
+     WHERE id = 1`
+  );
+  if (res.rows.length === 0) {
+    await pool.query(
+      `INSERT INTO app_security_settings (id, pin_enabled)
+       VALUES (1, false)
+       ON CONFLICT (id) DO NOTHING`
+    );
+    return {
+      pin_enabled: false,
+      pin_hash: null,
+      pin_salt: null,
+      pin_algorithm: PIN_ALGORITHM,
+    };
+  }
+  const r = res.rows[0];
+  return {
+    pin_enabled: Boolean(r.pin_enabled),
+    pin_hash: r.pin_hash || null,
+    pin_salt: r.pin_salt || null,
+    pin_algorithm: r.pin_algorithm || PIN_ALGORITHM,
+  };
+}
+
+async function requireAppUnlocked(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+) {
+  try {
+    const sec = await getSecurityRow();
+    if (!sec.pin_enabled) {
+      return next();
+    }
+    const token = extractBearerToken(req.headers.authorization);
+    if (isValidUnlockToken(token)) {
+      return next();
+    }
+    return res.status(401).json({
+      error: "Buku harian terkunci. Masukkan PIN untuk melanjutkan.",
+      locked: true,
+    });
+  } catch (err: any) {
+    console.error("Security check error:", err);
+    return res.status(500).json({ error: "Gagal memeriksa status keamanan aplikasi." });
   }
 }
 
@@ -241,7 +424,7 @@ async function generateTextWithRetry(params: {
   config?: any;
   primaryModel?: string;
   fallbackModel?: string;
-}) {
+}): Promise<{ response: any; modelName: string }> {
   const ai = new GoogleGenAI({
     apiKey: process.env.GEMINI_API_KEY,
     httpOptions: { headers: { "User-Agent": "aistudio-build" } },
@@ -255,11 +438,12 @@ async function generateTextWithRetry(params: {
   for (let i = 0; i < modelsToTry.length; i++) {
     const model = modelsToTry[i];
     try {
-      return await ai.models.generateContent({
+      const response = await ai.models.generateContent({
         model,
         contents: params.contents,
         config: params.config,
       });
+      return { response, modelName: model };
     } catch (err: any) {
       lastErr = err;
       if (!isTransientGeminiError(err) || i === modelsToTry.length - 1) {
@@ -272,7 +456,6 @@ async function generateTextWithRetry(params: {
   throw lastErr;
 }
 
-// AI Mood Analysis helper using Gemini
 async function analyzeMoodWithAI(
   moodText: string
 ): Promise<{ score: number; label: string; emoji: string }> {
@@ -307,7 +490,7 @@ Tentukan:
 
 Berikan dalam format JSON.`;
 
-    const response = await generateTextWithRetry({
+    const { response } = await generateTextWithRetry({
       contents: prompt,
       config: {
         responseMimeType: "application/json",
@@ -370,34 +553,260 @@ Berikan dalam format JSON.`;
 }
 
 function isValidDateString(dateStr: string): boolean {
-  return /^\d{4}-\d{2}-\d{2}$/.test(dateStr);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return false;
+  const [y, m, d] = dateStr.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
 }
 
-// API Routes
-app.get("/api/db/status", async (req, res) => {
-  const sqlCode = `-- 1. Buat tabel tunggal jurnal harian & mood tracker
-CREATE TABLE IF NOT EXISTS journal_entries (
-  id SERIAL PRIMARY KEY,
-  entry_date DATE NOT NULL,
-  journal_content TEXT NOT NULL,
-  mood_score INT NOT NULL,
-  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
+function parseRating1To5(val: any): number | null {
+  if (val === null || val === undefined || val === "") return null;
+  const n = Number(val);
+  if (!Number.isInteger(n) || n < 1 || n > 5) return null;
+  return n;
+}
 
--- 2. (Opsional untuk Neon Data API / PostgREST) Beri hak akses role API
--- GRANT SELECT, INSERT, UPDATE, DELETE ON journal_entries TO authenticated;
--- GRANT USAGE, SELECT ON SEQUENCE journal_entries_id_seq TO authenticated;`;
+function sanitizeContextInput(raw: any): JournalEntryContextPayload | null {
+  if (!raw || typeof raw !== "object") return null;
+  const sleep_quality = parseRating1To5(raw.sleep_quality);
+  const energy_level = parseRating1To5(raw.energy_level);
+  const stress_level = parseRating1To5(raw.stress_level);
+  const activities = Array.isArray(raw.activities)
+    ? Array.from(
+        new Set(
+          raw.activities
+            .map((a: any) => (typeof a === "string" ? a.trim().slice(0, 40) : ""))
+            .filter(Boolean)
+        )
+      ).slice(0, 15) as string[]
+    : [];
+  const notes = typeof raw.notes === "string" ? raw.notes.trim().slice(0, 1000) : "";
+
+  if (
+    sleep_quality === null &&
+    energy_level === null &&
+    stress_level === null &&
+    activities.length === 0 &&
+    !notes
+  ) {
+    return null;
+  }
+
+  return { sleep_quality, energy_level, stress_level, activities, notes };
+}
+
+function sanitizeGratitudeInput(raw: any): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((item: any) =>
+      typeof item === "string"
+        ? item.trim()
+        : item && typeof item.item_text === "string"
+        ? item.item_text.trim()
+        : ""
+    )
+    .filter(Boolean)
+    .map((text: string) => text.slice(0, 300))
+    .slice(0, 12);
+}
+
+async function hydrateJournalRows(rawRows: any[]): Promise<JournalEntry[]> {
+  const unpacked = rawRows.map(unpackServerJournalRow);
+  if (!pool || unpacked.length === 0) {
+    return unpacked;
+  }
+
+  const ids = unpacked.map((e) => e.id);
+  const [contextRes, promptRes, gratitudeRes] = await Promise.all([
+    pool.query(
+      `SELECT journal_entry_id, sleep_quality, energy_level, stress_level, activities, notes, created_at, updated_at
+       FROM journal_entry_context
+       WHERE journal_entry_id = ANY($1::int[])`,
+      [ids]
+    ),
+    pool.query(
+      `SELECT jep.journal_entry_id, jp.id, jp.slug, jp.title, jp.prompt_text, jp.category
+       FROM journal_entry_prompts jep
+       JOIN journal_prompts jp ON jp.id = jep.prompt_id
+       WHERE jep.journal_entry_id = ANY($1::int[])`,
+      [ids]
+    ),
+    pool.query(
+      `SELECT id, journal_entry_id, item_text, position, created_at
+       FROM gratitude_items
+       WHERE journal_entry_id = ANY($1::int[])
+       ORDER BY position ASC, id ASC`,
+      [ids]
+    ),
+  ]);
+
+  const contextByEntry = new Map<number, JournalEntryContextPayload>();
+  for (const r of contextRes.rows) {
+    contextByEntry.set(Number(r.journal_entry_id), {
+      journal_entry_id: Number(r.journal_entry_id),
+      sleep_quality: r.sleep_quality !== null ? Number(r.sleep_quality) : null,
+      energy_level: r.energy_level !== null ? Number(r.energy_level) : null,
+      stress_level: r.stress_level !== null ? Number(r.stress_level) : null,
+      activities: Array.isArray(r.activities) ? r.activities : [],
+      notes: r.notes || "",
+      created_at: r.created_at,
+      updated_at: r.updated_at,
+    });
+  }
+
+  const promptByEntry = new Map<number, JournalEntry["prompt"]>();
+  for (const r of promptRes.rows) {
+    promptByEntry.set(Number(r.journal_entry_id), {
+      id: Number(r.id),
+      slug: r.slug,
+      title: r.title,
+      prompt_text: r.prompt_text,
+      category: r.category,
+    });
+  }
+
+  const gratitudeByEntry = new Map<number, GratitudeItemPayload[]>();
+  for (const r of gratitudeRes.rows) {
+    const eid = Number(r.journal_entry_id);
+    const list = gratitudeByEntry.get(eid) || [];
+    list.push({
+      id: Number(r.id),
+      journal_entry_id: eid,
+      item_text: r.item_text,
+      position: Number(r.position),
+      created_at: r.created_at,
+    });
+    gratitudeByEntry.set(eid, list);
+  }
+
+  return unpacked.map((entry) => ({
+    ...entry,
+    context: contextByEntry.get(entry.id) || null,
+    prompt: promptByEntry.get(entry.id) || null,
+    gratitude_items: gratitudeByEntry.get(entry.id) || [],
+  }));
+}
+
+function stripHtmlTags(html: string): string {
+  return html
+    .replace(/^<!--htk:[\s\S]*?-->\s*/i, "")
+    .replace(/<img[^>]*>/gi, " [gambar] ")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(p|div|li)>/gi, "\n")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .trim();
+}
+
+function computePatternSummaryFromEntries(entries: JournalEntry[]) {
+  const bucketMap = (
+    getter: (ctx: JournalEntryContextPayload) => number | null,
+    labels: { low: string; mid: string; high: string }
+  ) => {
+    const buckets: Record<string, number[]> = {
+      [labels.low]: [],
+      [labels.mid]: [],
+      [labels.high]: [],
+    };
+    for (const e of entries) {
+      if (!e.context) continue;
+      const val = getter(e.context);
+      if (val === null || val === undefined) continue;
+      if (val <= 2) buckets[labels.low].push(e.mood_score);
+      else if (val === 3) buckets[labels.mid].push(e.mood_score);
+      else buckets[labels.high].push(e.mood_score);
+    }
+    return Object.entries(buckets).map(([bucket, scores]) => ({
+      bucket,
+      count: scores.length,
+      avg_mood:
+        scores.length > 0
+          ? Number((scores.reduce((a, b) => a + b, 0) / scores.length).toFixed(2))
+          : 0,
+    }));
+  };
+
+  const actMap = new Map<string, number[]>();
+  let entriesWithContext = 0;
+  let gratitudeCount = 0;
+  let pinnedCount = 0;
+
+  for (const e of entries) {
+    if (e.is_pinned) pinnedCount++;
+    if (e.gratitude_items) gratitudeCount += e.gratitude_items.length;
+    if (e.context) {
+      entriesWithContext++;
+      for (const act of e.context.activities || []) {
+        const list = actMap.get(act) || [];
+        list.push(e.mood_score);
+        actMap.set(act, list);
+      }
+    }
+  }
+
+  const by_activity = Array.from(actMap.entries())
+    .map(([activity, scores]) => ({
+      activity,
+      count: scores.length,
+      avg_mood: Number((scores.reduce((a, b) => a + b, 0) / scores.length).toFixed(2)),
+    }))
+    .sort((a, b) => b.count - a.count || b.avg_mood - a.avg_mood)
+    .slice(0, 10);
+
+  const overall_avg_mood =
+    entries.length > 0
+      ? Number(
+          (entries.reduce((acc, e) => acc + Number(e.mood_score), 0) / entries.length).toFixed(2)
+        )
+      : null;
+
+  return {
+    total_entries: entries.length,
+    entries_with_context: entriesWithContext,
+    pinned_count: pinnedCount,
+    gratitude_count: gratitudeCount,
+    overall_avg_mood,
+    by_sleep: bucketMap((c) => c.sleep_quality, {
+      low: "Tidur Kurang (1–2)",
+      mid: "Tidur Cukup (3)",
+      high: "Tidur Nyenyak (4–5)",
+    }),
+    by_energy: bucketMap((c) => c.energy_level, {
+      low: "Energi Rendah (1–2)",
+      mid: "Energi Sedang (3)",
+      high: "Energi Tinggi (4–5)",
+    }),
+    by_stress: bucketMap((c) => c.stress_level, {
+      low: "Stres Rendah (1–2)",
+      mid: "Stres Sedang (3)",
+      high: "Stres Tinggi (4–5)",
+    }),
+    by_activity,
+  };
+}
+
+// ============================================================================
+// PUBLIC / PRE-UNLOCK ROUTES
+// ============================================================================
+
+app.get("/api/db/status", async (_req, res) => {
+  const sqlCode = `-- Referensi skema Neon PostgreSQL (HATIKITA_DATABASE_DEFINITION.md)
+-- Tabel utama: journal_entries (+ is_pinned), journal_prompts,
+-- journal_entry_prompts, journal_entry_context, personal_milestones,
+-- gratitude_items, ai_insights, app_security_settings`;
 
   if (pool) {
     try {
-      const client = await pool.connect();
-      await client.query("SELECT 1");
-      client.release();
+      const tables = await inspectPublicSchema();
       return res.json({
         connected: true,
         mode: "postgres",
         restEndpoint: neonRestUrl,
-        message: "Terhubung langsung ke Neon DB PostgreSQL (DATABASE_URL).",
+        message: `Terhubung langsung ke Neon PostgreSQL (${tables.length} tabel terverifikasi di schema public).`,
+        tablesDetected: tables,
         sqlCode,
       });
     } catch (err: any) {
@@ -429,48 +838,354 @@ CREATE TABLE IF NOT EXISTS journal_entries (
     restEndpoint: neonRestUrl,
     restStatus: restCheck.status,
     message: needsJwt
-      ? `Endpoint Neon Data API merespons HTTP 401 (memerlukan token JWT Bearer). Tambahkan NEON_REST_API_TOKEN atau DATABASE_URL di Secrets agar data tersimpan permanen. Saat ini berjalan dengan penyimpanan lokal sementara.`
-      : `Neon Data API belum siap (HTTP ${restCheck.status}). Pastikan tabel journal_entries sudah dibuat dan token dikonfigurasi. Saat ini berjalan dengan penyimpanan lokal sementara.`,
+      ? `Endpoint Neon Data API merespons HTTP 401. Tambahkan DATABASE_URL di Secrets agar seluruh relasi Neon PostgreSQL aktif.`
+      : `Neon DB belum terhubung (HTTP ${restCheck.status}). Menggunakan penyimpanan sementara.`,
     sqlCode,
   });
 });
 
-app.get("/api/journals", async (req, res) => {
+app.get("/api/security/status", async (req, res) => {
+  try {
+    const sec = await getSecurityRow();
+    const throttle = getPinThrottleState(getClientThrottleKey(req));
+    const token = extractBearerToken(req.headers.authorization);
+    const unlocked = !sec.pin_enabled || isValidUnlockToken(token);
+
+    return res.json({
+      pin_enabled: sec.pin_enabled,
+      unlocked,
+      remaining_attempts: throttle.remainingAttempts,
+      locked_until_ms: throttle.lockedUntilMs,
+      algorithm: sec.pin_algorithm || PIN_ALGORITHM,
+    });
+  } catch (err: any) {
+    console.error("Failed to read security status:", err);
+    return res.status(500).json({ error: "Gagal memeriksa status kunci PIN." });
+  }
+});
+
+app.post("/api/security/verify", async (req, res) => {
+  const { pin } = req.body || {};
+  if (typeof pin !== "string" || !isValidPinFormat(pin.trim())) {
+    return res.status(400).json({ error: "PIN harus berupa 4 hingga 8 digit angka." });
+  }
+
+  const clientKey = getClientThrottleKey(req);
+  const throttle = getPinThrottleState(clientKey);
+  if (!throttle.allowed) {
+    return res.status(429).json({
+      error: `Terlalu banyak percobaan gagal. Coba lagi dalam ${throttle.retryAfterSec} detik.`,
+      locked_until_ms: throttle.lockedUntilMs,
+      retry_after_sec: throttle.retryAfterSec,
+      remaining_attempts: 0,
+    });
+  }
+
+  try {
+    const sec = await getSecurityRow();
+    if (!sec.pin_enabled) {
+      return res.json({ unlocked: true, sessionToken: null });
+    }
+
+    const ok = verifyPinServer(pin.trim(), sec.pin_hash, sec.pin_salt, sec.pin_algorithm);
+    if (!ok) {
+      const failState = recordFailedPinAttempt(clientKey);
+      const status = failState.lockedUntilMs > 0 ? 429 : 401;
+      return res.status(status).json({
+        error:
+          failState.lockedUntilMs > 0
+            ? `PIN salah 5 kali. Terkunci sementara selama ${failState.retryAfterSec} detik.`
+            : `PIN tidak cocok. Sisa ${failState.remainingAttempts} percobaan.`,
+        remaining_attempts: failState.remainingAttempts,
+        locked_until_ms: failState.lockedUntilMs,
+        retry_after_sec: failState.retryAfterSec,
+      });
+    }
+
+    resetPinAttempts(clientKey);
+    const sessionToken = issueUnlockToken();
+    return res.json({
+      unlocked: true,
+      sessionToken,
+      remaining_attempts: 5,
+      locked_until_ms: 0,
+    });
+  } catch (err: any) {
+    console.error("PIN verify error:", err);
+    return res.status(500).json({ error: "Gagal memverifikasi PIN di server." });
+  }
+});
+
+app.post("/api/security/lock", (req, res) => {
+  const token = extractBearerToken(req.headers.authorization);
+  revokeUnlockToken(token);
+  return res.json({ unlocked: false });
+});
+
+app.post("/api/security/pin", async (req, res) => {
+  const { currentPin, newPin } = req.body || {};
+  if (typeof newPin !== "string" || !isValidPinFormat(newPin.trim())) {
+    return res.status(400).json({ error: "PIN baru harus terdiri dari 4 hingga 8 digit angka." });
+  }
+
+  const clientKey = getClientThrottleKey(req);
+  try {
+    const sec = await getSecurityRow();
+    if (sec.pin_enabled) {
+      const throttle = getPinThrottleState(clientKey);
+      if (!throttle.allowed) {
+        return res.status(429).json({
+          error: `Terlalu banyak percobaan gagal. Coba lagi dalam ${throttle.retryAfterSec} detik.`,
+          locked_until_ms: throttle.lockedUntilMs,
+          remaining_attempts: 0,
+        });
+      }
+      if (typeof currentPin !== "string" || !isValidPinFormat(currentPin.trim())) {
+        return res.status(400).json({ error: "Masukkan PIN saat ini yang valid untuk mengganti PIN." });
+      }
+      const match = verifyPinServer(
+        currentPin.trim(),
+        sec.pin_hash,
+        sec.pin_salt,
+        sec.pin_algorithm
+      );
+      if (!match) {
+        const failState = recordFailedPinAttempt(clientKey);
+        return res.status(failState.lockedUntilMs > 0 ? 429 : 401).json({
+          error:
+            failState.lockedUntilMs > 0
+              ? `PIN saat ini salah terlalu banyak. Coba lagi dalam ${failState.retryAfterSec} detik.`
+              : `PIN saat ini tidak sesuai. Sisa ${failState.remainingAttempts} percobaan.`,
+          remaining_attempts: failState.remainingAttempts,
+          locked_until_ms: failState.lockedUntilMs,
+        });
+      }
+      resetPinAttempts(clientKey);
+    }
+
+    const hashed = hashPinServer(newPin.trim());
+    if (pool) {
+      await pool.query(
+        `INSERT INTO app_security_settings (id, pin_enabled, pin_hash, pin_salt, pin_algorithm, updated_at)
+         VALUES (1, true, $1, $2, $3, NOW())
+         ON CONFLICT (id) DO UPDATE
+         SET pin_enabled = true,
+             pin_hash = EXCLUDED.pin_hash,
+             pin_salt = EXCLUDED.pin_salt,
+             pin_algorithm = EXCLUDED.pin_algorithm,
+             updated_at = NOW()`,
+        [hashed.hash, hashed.salt, hashed.algorithm]
+      );
+    } else {
+      memorySecurity = {
+        pin_enabled: true,
+        pin_hash: hashed.hash,
+        pin_salt: hashed.salt,
+        pin_algorithm: hashed.algorithm,
+      };
+    }
+
+    const sessionToken = issueUnlockToken();
+    return res.json({
+      pin_enabled: true,
+      unlocked: true,
+      sessionToken,
+      algorithm: hashed.algorithm,
+    });
+  } catch (err: any) {
+    console.error("Failed to save PIN:", err);
+    return res.status(500).json({ error: "Gagal menyimpan pengaturan PIN." });
+  }
+});
+
+app.delete("/api/security/pin", async (req, res) => {
+  const { currentPin } = req.body || {};
+  const clientKey = getClientThrottleKey(req);
+
+  try {
+    const sec = await getSecurityRow();
+    if (!sec.pin_enabled) {
+      return res.json({ pin_enabled: false });
+    }
+
+    const throttle = getPinThrottleState(clientKey);
+    if (!throttle.allowed) {
+      return res.status(429).json({
+        error: `Terlalu banyak percobaan gagal. Coba lagi dalam ${throttle.retryAfterSec} detik.`,
+        locked_until_ms: throttle.lockedUntilMs,
+        remaining_attempts: 0,
+      });
+    }
+
+    if (typeof currentPin !== "string" || !isValidPinFormat(currentPin.trim())) {
+      return res.status(400).json({ error: "Masukkan PIN saat ini untuk menonaktifkan gembok." });
+    }
+
+    const match = verifyPinServer(
+      currentPin.trim(),
+      sec.pin_hash,
+      sec.pin_salt,
+      sec.pin_algorithm
+    );
+    if (!match) {
+      const failState = recordFailedPinAttempt(clientKey);
+      return res.status(failState.lockedUntilMs > 0 ? 429 : 401).json({
+        error:
+          failState.lockedUntilMs > 0
+            ? `PIN salah terlalu banyak. Coba lagi dalam ${failState.retryAfterSec} detik.`
+            : `PIN tidak cocok. Sisa ${failState.remainingAttempts} percobaan.`,
+        remaining_attempts: failState.remainingAttempts,
+        locked_until_ms: failState.lockedUntilMs,
+      });
+    }
+
+    resetPinAttempts(clientKey);
+    if (pool) {
+      await pool.query(
+        `UPDATE app_security_settings
+         SET pin_enabled = false, pin_hash = NULL, pin_salt = NULL, updated_at = NOW()
+         WHERE id = 1`
+      );
+    } else {
+      memorySecurity = {
+        pin_enabled: false,
+        pin_hash: null,
+        pin_salt: null,
+        pin_algorithm: PIN_ALGORITHM,
+      };
+    }
+
+    return res.json({ pin_enabled: false, unlocked: true });
+  } catch (err: any) {
+    console.error("Failed to disable PIN:", err);
+    return res.status(500).json({ error: "Gagal menonaktifkan PIN." });
+  }
+});
+
+// ============================================================================
+// PROTECTED APPLICATION ROUTES (require unlock when PIN is enabled)
+// ============================================================================
+
+app.get("/api/prompts", requireAppUnlocked, async (_req, res) => {
   if (pool) {
     try {
       const result = await pool.query(
-        "SELECT id, entry_date, journal_content, mood_score, created_at FROM journal_entries ORDER BY entry_date DESC, id DESC"
+        `SELECT id, slug, title, prompt_text, category, is_active, created_at
+         FROM journal_prompts
+         WHERE is_active = true
+         ORDER BY category ASC, title ASC`
       );
-      return res.json(result.rows.map(unpackServerJournalRow));
+      return res.json(
+        result.rows.map((r: any) => ({
+          id: Number(r.id),
+          slug: r.slug,
+          title: r.title,
+          prompt_text: r.prompt_text,
+          category: r.category,
+          is_active: Boolean(r.is_active),
+          created_at: r.created_at,
+        }))
+      );
+    } catch (err: any) {
+      console.error("Error fetching prompts:", err);
+      return res.status(500).json({ error: "Gagal memuat daftar pemantik jurnal." });
+    }
+  }
+  return res.json(memoryPrompts);
+});
+
+app.get("/api/journals/on-this-day", requireAppUnlocked, async (req, res) => {
+  const dateParam =
+    typeof req.query.date === "string" && isValidDateString(req.query.date)
+      ? req.query.date
+      : formatPgDate(new Date());
+  const [year, month, day] = dateParam.split("-").map(Number);
+
+  if (pool) {
+    try {
+      const exactRes = await pool.query(
+        `SELECT id, entry_date, journal_content, mood_score, is_pinned, created_at
+         FROM journal_entries
+         WHERE EXTRACT(MONTH FROM entry_date) = $1
+           AND EXTRACT(DAY FROM entry_date) = $2
+           AND EXTRACT(YEAR FROM entry_date) < $3
+         ORDER BY entry_date DESC, id DESC`,
+        [month, day, year]
+      );
+
+      const fallbackRes = await pool.query(
+        `SELECT id, entry_date, journal_content, mood_score, is_pinned, created_at
+         FROM journal_entries
+         WHERE EXTRACT(DAY FROM entry_date) = $1
+           AND entry_date < $2::date
+           AND NOT (EXTRACT(MONTH FROM entry_date) = $3 AND EXTRACT(YEAR FROM entry_date) < $4)
+         ORDER BY entry_date DESC, id DESC
+         LIMIT 10`,
+        [day, dateParam, month, year]
+      );
+
+      const [exact_years, same_day_other_months] = await Promise.all([
+        hydrateJournalRows(exactRes.rows),
+        hydrateJournalRows(fallbackRes.rows),
+      ]);
+
+      return res.json({ date: dateParam, exact_years, same_day_other_months });
+    } catch (err: any) {
+      console.error("Error fetching On This Day entries:", err);
+      return res.status(500).json({ error: "Gagal memuat kenangan On This Day." });
+    }
+  }
+
+  const exact_years = memoryEntries.filter((e) => {
+    const [ey, em, ed] = e.entry_date.split("-").map(Number);
+    return em === month && ed === day && ey < year;
+  });
+  const same_day_other_months = memoryEntries.filter((e) => {
+    const [ey, em, ed] = e.entry_date.split("-").map(Number);
+    return ed === day && e.entry_date < dateParam && !(em === month && ey < year);
+  });
+  return res.json({ date: dateParam, exact_years, same_day_other_months });
+});
+
+app.get("/api/journals", requireAppUnlocked, async (_req, res) => {
+  if (pool) {
+    try {
+      const result = await pool.query(
+        `SELECT id, entry_date, journal_content, mood_score, is_pinned, created_at
+         FROM journal_entries
+         ORDER BY is_pinned DESC, entry_date DESC, id DESC`
+      );
+      const hydrated = await hydrateJournalRows(result.rows);
+      return res.json(hydrated);
     } catch (err: any) {
       console.error("Error fetching journals from Neon DB:", err);
       return res.status(500).json({ error: err.message });
     }
   }
 
-  if (neonRestToken) {
-    try {
-      const restRes = await neonRestFetch(
-        "/journal_entries?select=id,entry_date,journal_content,mood_score,created_at&order=entry_date.desc,id.desc",
-        { method: "GET" }
-      );
-      if (restRes.ok) {
-        const rows = (await restRes.json()) as any[];
-        return res.json(rows.map(unpackServerJournalRow));
-      }
-    } catch (err) {
-      console.error("Neon REST fetch failed, falling back to memory:", err);
-    }
-  }
-
   const formatted = memoryEntries.map((e) => unpackServerJournalRow(e));
   return res.json(
-    formatted.sort((a, b) => b.entry_date.localeCompare(a.entry_date) || b.id - a.id)
+    formatted.sort(
+      (a, b) =>
+        Number(b.is_pinned) - Number(a.is_pinned) ||
+        b.entry_date.localeCompare(a.entry_date) ||
+        b.id - a.id
+    )
   );
 });
 
-app.post("/api/journals", async (req, res) => {
-  const { entry_date, entry_title, journal_content, mood_text } = req.body;
+app.post("/api/journals", requireAppUnlocked, async (req, res) => {
+  const {
+    entry_date,
+    entry_title,
+    journal_content,
+    mood_text,
+    is_pinned,
+    context,
+    prompt_id,
+    gratitude_items,
+  } = req.body || {};
+
   if (
     typeof entry_date !== "string" ||
     !isValidDateString(entry_date) ||
@@ -479,14 +1194,23 @@ app.post("/api/journals", async (req, res) => {
     typeof mood_text !== "string" ||
     !mood_text.trim()
   ) {
-    return res.status(400).json({ error: "Tanggal (YYYY-MM-DD), isi jurnal, dan suasana hati wajib diisi dengan valid." });
+    return res.status(400).json({
+      error: "Tanggal (YYYY-MM-DD), isi jurnal, dan suasana hati wajib diisi dengan valid.",
+    });
   }
 
   const trimmedTitle = typeof entry_title === "string" ? entry_title.trim().slice(0, 160) : "";
   const trimmedContent = journal_content.trim().slice(0, 500000);
+  const pinnedFlag = Boolean(is_pinned);
+  const cleanContext = sanitizeContextInput(context);
+  const cleanGratitude = sanitizeGratitudeInput(gratitude_items);
+  const parsedPromptId =
+    prompt_id !== null && prompt_id !== undefined && Number.isInteger(Number(prompt_id)) && Number(prompt_id) > 0
+      ? Number(prompt_id)
+      : null;
+
   const analyzed = await analyzeMoodWithAI(mood_text.trim().slice(0, 300));
   const mood_score = analyzed.score;
-
   const packedContent = packServerJournalContent(trimmedContent, {
     title: trimmedTitle,
     moodLabel: analyzed.label,
@@ -494,44 +1218,75 @@ app.post("/api/journals", async (req, res) => {
   });
 
   if (pool) {
+    const client = await pool.connect();
     try {
-      const result = await pool.query(
-        `INSERT INTO journal_entries (entry_date, journal_content, mood_score)
-         VALUES ($1, $2, $3)
-         RETURNING id, entry_date, journal_content, mood_score, created_at`,
-        [entry_date, packedContent, mood_score]
+      await client.query("BEGIN");
+
+      const insertRes = await client.query(
+        `INSERT INTO journal_entries (entry_date, journal_content, mood_score, is_pinned)
+         VALUES ($1, $2, $3, $4)
+         RETURNING id, entry_date, journal_content, mood_score, is_pinned, created_at`,
+        [entry_date, packedContent, mood_score, pinnedFlag]
       );
-      const row = result.rows[0];
-      customEmojiMap.set(row.id, analyzed.emoji);
-      return res.status(201).json(unpackServerJournalRow(row));
-    } catch (err: any) {
-      console.error("Error inserting journal into Neon DB:", err);
-      return res.status(500).json({ error: err.message });
-    }
-  }
+      const row = insertRes.rows[0];
+      const entryId = Number(row.id);
 
-  if (neonRestToken) {
-    try {
-      const restRes = await neonRestFetch("/journal_entries", {
-        method: "POST",
-        headers: { Prefer: "return=representation" },
-        body: JSON.stringify({
-          entry_date,
-          journal_content: packedContent,
-          mood_score,
-        }),
-      });
-      if (restRes.ok) {
-        const created = (await restRes.json()) as any[];
-        const row = created[0];
-        customEmojiMap.set(row.id, analyzed.emoji);
-        return res.status(201).json(unpackServerJournalRow(row));
+      if (parsedPromptId !== null) {
+        const promptCheck = await client.query(
+          `SELECT id FROM journal_prompts WHERE id = $1`,
+          [parsedPromptId]
+        );
+        if (promptCheck.rows.length > 0) {
+          await client.query(
+            `INSERT INTO journal_entry_prompts (journal_entry_id, prompt_id)
+             VALUES ($1, $2)
+             ON CONFLICT (journal_entry_id) DO UPDATE SET prompt_id = EXCLUDED.prompt_id`,
+            [entryId, parsedPromptId]
+          );
+        }
       }
-    } catch (err) {
-      console.error("Neon REST insert failed, falling back to memory:", err);
+
+      if (cleanContext) {
+        await client.query(
+          `INSERT INTO journal_entry_context
+           (journal_entry_id, sleep_quality, energy_level, stress_level, activities, notes)
+           VALUES ($1, $2, $3, $4, $5, $6)`,
+          [
+            entryId,
+            cleanContext.sleep_quality,
+            cleanContext.energy_level,
+            cleanContext.stress_level,
+            cleanContext.activities,
+            cleanContext.notes || null,
+          ]
+        );
+      }
+
+      for (let i = 0; i < cleanGratitude.length; i++) {
+        await client.query(
+          `INSERT INTO gratitude_items (journal_entry_id, item_text, position)
+           VALUES ($1, $2, $3)`,
+          [entryId, cleanGratitude[i], i + 1]
+        );
+      }
+
+      await client.query("COMMIT");
+      customEmojiMap.set(entryId, analyzed.emoji);
+
+      const [hydrated] = await hydrateJournalRows([row]);
+      return res.status(201).json(hydrated);
+    } catch (err: any) {
+      await client.query("ROLLBACK");
+      console.error("Error inserting journal transactionally:", err);
+      return res.status(500).json({ error: err.message || "Gagal menyimpan jurnal ke database." });
+    } finally {
+      client.release();
     }
   }
 
+  const promptMatch = parsedPromptId
+    ? memoryPrompts.find((p) => p.id === parsedPromptId) || null
+    : null;
   const newEntry: JournalEntry = {
     id: Date.now(),
     entry_date,
@@ -540,19 +1295,70 @@ app.post("/api/journals", async (req, res) => {
     mood_score,
     mood_label: analyzed.label,
     mood_emoji: analyzed.emoji,
+    is_pinned: pinnedFlag,
     created_at: new Date().toISOString(),
+    context: cleanContext,
+    prompt: promptMatch,
+    gratitude_items: cleanGratitude.map((t, idx) => ({ item_text: t, position: idx + 1 })),
   };
   memoryEntries.unshift(newEntry);
   return res.status(201).json(newEntry);
 });
 
-app.patch("/api/journals/:id", async (req, res) => {
+app.patch("/api/journals/:id/pin", requireAppUnlocked, async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) {
     return res.status(400).json({ error: "ID jurnal tidak valid." });
   }
 
-  const { entry_date, entry_title, journal_content, mood_text, existing_mood_label, existing_mood_emoji } = req.body;
+  const { is_pinned } = req.body || {};
+  if (typeof is_pinned !== "boolean") {
+    return res.status(400).json({ error: "Nilai is_pinned (boolean) wajib disertakan." });
+  }
+
+  if (pool) {
+    try {
+      const result = await pool.query(
+        `UPDATE journal_entries SET is_pinned = $1 WHERE id = $2 RETURNING id, is_pinned`,
+        [is_pinned, id]
+      );
+      if (result.rowCount === 0) {
+        return res.status(404).json({ error: "Catatan tidak ditemukan." });
+      }
+      return res.json({
+        id: Number(result.rows[0].id),
+        is_pinned: Boolean(result.rows[0].is_pinned),
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err.message });
+    }
+  }
+
+  const idx = memoryEntries.findIndex((e) => e.id === id);
+  if (idx === -1) return res.status(404).json({ error: "Catatan tidak ditemukan." });
+  memoryEntries[idx].is_pinned = is_pinned;
+  return res.json({ id, is_pinned });
+});
+
+app.patch("/api/journals/:id", requireAppUnlocked, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: "ID jurnal tidak valid." });
+  }
+
+  const {
+    entry_date,
+    entry_title,
+    journal_content,
+    mood_text,
+    existing_mood_label,
+    existing_mood_emoji,
+    is_pinned,
+    context,
+    prompt_id,
+    gratitude_items,
+  } = req.body || {};
+
   if (
     typeof entry_date !== "string" ||
     !isValidDateString(entry_date) ||
@@ -576,48 +1382,99 @@ app.patch("/api/journals/:id", async (req, res) => {
   });
 
   if (pool) {
+    const client = await pool.connect();
     try {
-      const result = analyzed
-        ? await pool.query(
-            `UPDATE journal_entries SET entry_date = $1, journal_content = $2, mood_score = $3 WHERE id = $4
-             RETURNING id, entry_date, journal_content, mood_score, created_at`,
-            [entry_date, packedContent, analyzed.score, id]
-          )
-        : await pool.query(
-            `UPDATE journal_entries SET entry_date = $1, journal_content = $2 WHERE id = $3
-             RETURNING id, entry_date, journal_content, mood_score, created_at`,
-            [entry_date, packedContent, id]
-          );
-      if (result.rowCount === 0) {
+      await client.query("BEGIN");
+
+      const fields: string[] = ["entry_date = $1", "journal_content = $2"];
+      const params: any[] = [entry_date, packedContent];
+      let paramIdx = 3;
+
+      if (analyzed) {
+        fields.push(`mood_score = $${paramIdx++}`);
+        params.push(analyzed.score);
+      }
+      if (typeof is_pinned === "boolean") {
+        fields.push(`is_pinned = $${paramIdx++}`);
+        params.push(is_pinned);
+      }
+      params.push(id);
+
+      const updateRes = await client.query(
+        `UPDATE journal_entries SET ${fields.join(", ")} WHERE id = $${paramIdx}
+         RETURNING id, entry_date, journal_content, mood_score, is_pinned, created_at`,
+        params
+      );
+
+      if (updateRes.rowCount === 0) {
+        await client.query("ROLLBACK");
         return res.status(404).json({ error: "Catatan tidak ditemukan." });
       }
-      const row = result.rows[0];
-      if (analyzed) customEmojiMap.set(row.id, analyzed.emoji);
-      return res.json(unpackServerJournalRow(row));
-    } catch (err: any) {
-      return res.status(500).json({ error: err.message });
-    }
-  }
+      const row = updateRes.rows[0];
 
-  if (neonRestToken) {
-    try {
-      const payload: Record<string, any> = { entry_date, journal_content: packedContent };
-      if (analyzed) payload.mood_score = analyzed.score;
-      const restRes = await neonRestFetch(`/journal_entries?id=eq.${id}`, {
-        method: "PATCH",
-        headers: { Prefer: "return=representation" },
-        body: JSON.stringify(payload),
-      });
-      if (restRes.ok) {
-        const updated = (await restRes.json()) as any[];
-        if (updated.length > 0) {
-          const row = updated[0];
-          if (analyzed) customEmojiMap.set(row.id, analyzed.emoji);
-          return res.json(unpackServerJournalRow(row));
+      if (context !== undefined) {
+        const cleanContext = sanitizeContextInput(context);
+        if (cleanContext) {
+          await client.query(
+            `INSERT INTO journal_entry_context
+             (journal_entry_id, sleep_quality, energy_level, stress_level, activities, notes, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, NOW())
+             ON CONFLICT (journal_entry_id) DO UPDATE
+             SET sleep_quality = EXCLUDED.sleep_quality,
+                 energy_level = EXCLUDED.energy_level,
+                 stress_level = EXCLUDED.stress_level,
+                 activities = EXCLUDED.activities,
+                 notes = EXCLUDED.notes,
+                 updated_at = NOW()`,
+            [
+              id,
+              cleanContext.sleep_quality,
+              cleanContext.energy_level,
+              cleanContext.stress_level,
+              cleanContext.activities,
+              cleanContext.notes || null,
+            ]
+          );
+        } else {
+          await client.query(`DELETE FROM journal_entry_context WHERE journal_entry_id = $1`, [id]);
         }
       }
-    } catch (err) {
-      console.error("Neon REST update failed, falling back to memory:", err);
+
+      if (prompt_id !== undefined) {
+        if (prompt_id === null) {
+          await client.query(`DELETE FROM journal_entry_prompts WHERE journal_entry_id = $1`, [id]);
+        } else if (Number.isInteger(Number(prompt_id)) && Number(prompt_id) > 0) {
+          await client.query(
+            `INSERT INTO journal_entry_prompts (journal_entry_id, prompt_id)
+             VALUES ($1, $2)
+             ON CONFLICT (journal_entry_id) DO UPDATE SET prompt_id = EXCLUDED.prompt_id`,
+            [id, Number(prompt_id)]
+          );
+        }
+      }
+
+      if (gratitude_items !== undefined) {
+        await client.query(`DELETE FROM gratitude_items WHERE journal_entry_id = $1`, [id]);
+        const cleanGratitude = sanitizeGratitudeInput(gratitude_items);
+        for (let i = 0; i < cleanGratitude.length; i++) {
+          await client.query(
+            `INSERT INTO gratitude_items (journal_entry_id, item_text, position)
+             VALUES ($1, $2, $3)`,
+            [id, cleanGratitude[i], i + 1]
+          );
+        }
+      }
+
+      await client.query("COMMIT");
+      if (analyzed) customEmojiMap.set(id, analyzed.emoji);
+      const [hydrated] = await hydrateJournalRows([row]);
+      return res.json(hydrated);
+    } catch (err: any) {
+      await client.query("ROLLBACK");
+      console.error("Error updating journal transactionally:", err);
+      return res.status(500).json({ error: err.message });
+    } finally {
+      client.release();
     }
   }
 
@@ -634,12 +1491,18 @@ app.patch("/api/journals/:id", async (req, res) => {
     mood_score: analyzed ? analyzed.score : existing.mood_score,
     mood_label: analyzed ? analyzed.label : existing.mood_label || scoreToDefaultLabel(existing.mood_score),
     mood_emoji: analyzed ? analyzed.emoji : existing.mood_emoji || scoreToDefaultEmoji(existing.mood_score),
+    is_pinned: typeof is_pinned === "boolean" ? is_pinned : existing.is_pinned,
+    context: context !== undefined ? sanitizeContextInput(context) : existing.context,
+    gratitude_items:
+      gratitude_items !== undefined
+        ? sanitizeGratitudeInput(gratitude_items).map((t, i) => ({ item_text: t, position: i + 1 }))
+        : existing.gratitude_items,
   };
   memoryEntries[idx] = updatedEntry;
   return res.json(updatedEntry);
 });
 
-app.delete("/api/journals/:id", async (req, res) => {
+app.delete("/api/journals/:id", requireAppUnlocked, async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) {
     return res.status(400).json({ error: "ID jurnal tidak valid." });
@@ -654,40 +1517,561 @@ app.delete("/api/journals/:id", async (req, res) => {
     }
   }
 
-  if (neonRestToken) {
-    try {
-      const restRes = await neonRestFetch(`/journal_entries?id=eq.${id}`, {
-        method: "DELETE",
-      });
-      if (restRes.ok) {
-        return res.json({ success: true });
-      }
-    } catch (err) {
-      console.error("Neon REST delete failed, falling back to memory:", err);
-    }
-  }
-
   memoryEntries = memoryEntries.filter((e) => e.id !== id);
   return res.json({ success: true });
 });
 
-function stripHtmlTags(html: string): string {
-  return html
-    .replace(/^<!--htk:[\s\S]*?-->\s*/i, "")
-    .replace(/<img[^>]*>/gi, " [gambar] ")
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/(p|div|li)>/gi, "\n")
-    .replace(/<[^>]+>/g, "")
-    .replace(/&nbsp;/g, " ")
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .trim();
-}
+// ============================================================================
+// PERSONAL MILESTONES & MEMORY TIMELINE
+// ============================================================================
 
-// Standalone AI Mood Analyzer for localStorage mode
-app.post("/api/ai/analyze-mood", async (req, res) => {
-  const { mood_text } = req.body;
+app.get("/api/milestones", requireAppUnlocked, async (_req, res) => {
+  if (pool) {
+    try {
+      const result = await pool.query(
+        `SELECT pm.id, pm.title, pm.description, pm.milestone_date, pm.category,
+                pm.journal_entry_id, pm.created_at,
+                je.entry_date AS linked_entry_date,
+                je.journal_content AS linked_entry_content
+         FROM personal_milestones pm
+         LEFT JOIN journal_entries je ON je.id = pm.journal_entry_id
+         ORDER BY pm.milestone_date DESC, pm.id DESC`
+      );
+      return res.json(
+        result.rows.map((r: any) => ({
+          id: Number(r.id),
+          title: r.title,
+          description: r.description || null,
+          milestone_date: formatPgDate(r.milestone_date),
+          category: r.category || "personal",
+          journal_entry_id: r.journal_entry_id !== null ? Number(r.journal_entry_id) : null,
+          created_at: r.created_at,
+          linked_entry_date: r.linked_entry_date ? formatPgDate(r.linked_entry_date) : null,
+          linked_entry_title: r.linked_entry_content
+            ? extractTitleFromRawContent(r.linked_entry_content) || null
+            : null,
+        }))
+      );
+    } catch (err: any) {
+      console.error("Error fetching milestones:", err);
+      return res.status(500).json({ error: "Gagal memuat daftar pencapaian." });
+    }
+  }
+  return res.json(memoryMilestones);
+});
+
+app.post("/api/milestones", requireAppUnlocked, async (req, res) => {
+  const { title, description, milestone_date, category, journal_entry_id } = req.body || {};
+  if (
+    typeof title !== "string" ||
+    !title.trim() ||
+    typeof milestone_date !== "string" ||
+    !isValidDateString(milestone_date)
+  ) {
+    return res.status(400).json({ error: "Judul dan tanggal pencapaian (YYYY-MM-DD) wajib diisi." });
+  }
+
+  const cleanTitle = title.trim().slice(0, 180);
+  const cleanDesc = typeof description === "string" && description.trim() ? description.trim().slice(0, 2000) : null;
+  const cleanCat = typeof category === "string" && category.trim() ? category.trim().slice(0, 40) : "personal";
+  const linkedId =
+    journal_entry_id !== null &&
+    journal_entry_id !== undefined &&
+    journal_entry_id !== "" &&
+    Number.isInteger(Number(journal_entry_id)) &&
+    Number(journal_entry_id) > 0
+      ? Number(journal_entry_id)
+      : null;
+
+  if (pool) {
+    try {
+      if (linkedId !== null) {
+        const check = await pool.query(`SELECT id FROM journal_entries WHERE id = $1`, [linkedId]);
+        if (check.rows.length === 0) {
+          return res.status(400).json({ error: "Entri jurnal yang ditautkan tidak ditemukan." });
+        }
+      }
+
+      const result = await pool.query(
+        `INSERT INTO personal_milestones (title, description, milestone_date, category, journal_entry_id)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING id, title, description, milestone_date, category, journal_entry_id, created_at`,
+        [cleanTitle, cleanDesc, milestone_date, cleanCat, linkedId]
+      );
+      const r = result.rows[0];
+      return res.status(201).json({
+        id: Number(r.id),
+        title: r.title,
+        description: r.description,
+        milestone_date: formatPgDate(r.milestone_date),
+        category: r.category,
+        journal_entry_id: r.journal_entry_id !== null ? Number(r.journal_entry_id) : null,
+        created_at: r.created_at,
+      });
+    } catch (err: any) {
+      console.error("Error creating milestone:", err);
+      return res.status(500).json({ error: err.message });
+    }
+  }
+
+  const m = {
+    id: Date.now(),
+    title: cleanTitle,
+    description: cleanDesc,
+    milestone_date,
+    category: cleanCat,
+    journal_entry_id: linkedId,
+    created_at: new Date().toISOString(),
+  };
+  memoryMilestones.unshift(m);
+  return res.status(201).json(m);
+});
+
+app.patch("/api/milestones/:id", requireAppUnlocked, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: "ID pencapaian tidak valid." });
+  }
+
+  const { title, description, milestone_date, category, journal_entry_id } = req.body || {};
+  if (
+    typeof title !== "string" ||
+    !title.trim() ||
+    typeof milestone_date !== "string" ||
+    !isValidDateString(milestone_date)
+  ) {
+    return res.status(400).json({ error: "Judul dan tanggal pencapaian wajib diisi." });
+  }
+
+  const cleanTitle = title.trim().slice(0, 180);
+  const cleanDesc = typeof description === "string" && description.trim() ? description.trim().slice(0, 2000) : null;
+  const cleanCat = typeof category === "string" && category.trim() ? category.trim().slice(0, 40) : "personal";
+  const linkedId =
+    journal_entry_id !== null &&
+    journal_entry_id !== undefined &&
+    journal_entry_id !== "" &&
+    Number.isInteger(Number(journal_entry_id)) &&
+    Number(journal_entry_id) > 0
+      ? Number(journal_entry_id)
+      : null;
+
+  if (pool) {
+    try {
+      const result = await pool.query(
+        `UPDATE personal_milestones
+         SET title = $1, description = $2, milestone_date = $3, category = $4, journal_entry_id = $5
+         WHERE id = $6
+         RETURNING id, title, description, milestone_date, category, journal_entry_id, created_at`,
+        [cleanTitle, cleanDesc, milestone_date, cleanCat, linkedId, id]
+      );
+      if (result.rowCount === 0) {
+        return res.status(404).json({ error: "Pencapaian tidak ditemukan." });
+      }
+      const r = result.rows[0];
+      return res.json({
+        id: Number(r.id),
+        title: r.title,
+        description: r.description,
+        milestone_date: formatPgDate(r.milestone_date),
+        category: r.category,
+        journal_entry_id: r.journal_entry_id !== null ? Number(r.journal_entry_id) : null,
+        created_at: r.created_at,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err.message });
+    }
+  }
+
+  const idx = memoryMilestones.findIndex((m) => m.id === id);
+  if (idx === -1) return res.status(404).json({ error: "Pencapaian tidak ditemukan." });
+  memoryMilestones[idx] = {
+    ...memoryMilestones[idx],
+    title: cleanTitle,
+    description: cleanDesc,
+    milestone_date,
+    category: cleanCat,
+    journal_entry_id: linkedId,
+  };
+  return res.json(memoryMilestones[idx]);
+});
+
+app.delete("/api/milestones/:id", requireAppUnlocked, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: "ID pencapaian tidak valid." });
+  }
+  if (pool) {
+    try {
+      await pool.query(`DELETE FROM personal_milestones WHERE id = $1`, [id]);
+      return res.json({ success: true });
+    } catch (err: any) {
+      return res.status(500).json({ error: err.message });
+    }
+  }
+  memoryMilestones = memoryMilestones.filter((m) => m.id !== id);
+  return res.json({ success: true });
+});
+
+app.get("/api/timeline", requireAppUnlocked, async (_req, res) => {
+  try {
+    let entries: JournalEntry[] = [];
+    let milestones: any[] = [];
+
+    if (pool) {
+      const [entriesRes, milestonesRes] = await Promise.all([
+        pool.query(
+          `SELECT id, entry_date, journal_content, mood_score, is_pinned, created_at
+           FROM journal_entries
+           ORDER BY entry_date DESC, id DESC`
+        ),
+        pool.query(
+          `SELECT pm.id, pm.title, pm.description, pm.milestone_date, pm.category,
+                  pm.journal_entry_id, pm.created_at,
+                  je.entry_date AS linked_entry_date,
+                  je.journal_content AS linked_entry_content
+           FROM personal_milestones pm
+           LEFT JOIN journal_entries je ON je.id = pm.journal_entry_id
+           ORDER BY pm.milestone_date DESC, pm.id DESC`
+        ),
+      ]);
+      entries = await hydrateJournalRows(entriesRes.rows);
+      milestones = milestonesRes.rows.map((r: any) => ({
+        id: Number(r.id),
+        title: r.title,
+        description: r.description || null,
+        milestone_date: formatPgDate(r.milestone_date),
+        category: r.category || "personal",
+        journal_entry_id: r.journal_entry_id !== null ? Number(r.journal_entry_id) : null,
+        created_at: r.created_at,
+        linked_entry_date: r.linked_entry_date ? formatPgDate(r.linked_entry_date) : null,
+        linked_entry_title: r.linked_entry_content
+          ? extractTitleFromRawContent(r.linked_entry_content) || null
+          : null,
+      }));
+    } else {
+      entries = memoryEntries;
+      milestones = memoryMilestones;
+    }
+
+    const items = [
+      ...entries.map((entry) => ({
+        uid: `journal-${entry.id}`,
+        item_type: "journal" as const,
+        date: entry.entry_date,
+        entry,
+      })),
+      ...milestones.map((milestone) => ({
+        uid: `milestone-${milestone.id}`,
+        item_type: "milestone" as const,
+        date: milestone.milestone_date,
+        milestone,
+      })),
+    ].sort((a, b) => b.date.localeCompare(a.date));
+
+    return res.json({
+      items,
+      total_entries: entries.length,
+      total_milestones: milestones.length,
+    });
+  } catch (err: any) {
+    console.error("Error building timeline:", err);
+    return res.status(500).json({ error: "Gagal memuat linimasa kenangan." });
+  }
+});
+
+// ============================================================================
+// AI INSIGHTS & MOOD PATTERN ANALYTICS
+// ============================================================================
+
+app.get("/api/insights", requireAppUnlocked, async (_req, res) => {
+  if (pool) {
+    try {
+      const result = await pool.query(
+        `SELECT ai.id, ai.journal_entry_id, ai.insight_type, ai.period_start, ai.period_end,
+                ai.content, ai.model_name, ai.created_at,
+                je.entry_date, je.journal_content
+         FROM ai_insights ai
+         LEFT JOIN journal_entries je ON je.id = ai.journal_entry_id
+         ORDER BY ai.created_at DESC, ai.id DESC`
+      );
+      return res.json(
+        result.rows.map((r: any) => ({
+          id: Number(r.id),
+          journal_entry_id: r.journal_entry_id !== null ? Number(r.journal_entry_id) : null,
+          insight_type: r.insight_type,
+          period_start: r.period_start ? formatPgDate(r.period_start) : null,
+          period_end: r.period_end ? formatPgDate(r.period_end) : null,
+          content: r.content,
+          model_name: r.model_name || null,
+          created_at: r.created_at,
+          entry_date: r.entry_date ? formatPgDate(r.entry_date) : null,
+          entry_title: r.journal_content
+            ? extractTitleFromRawContent(r.journal_content) || null
+            : null,
+        }))
+      );
+    } catch (err: any) {
+      console.error("Error fetching insights:", err);
+      return res.status(500).json({ error: "Gagal memuat daftar insight AI." });
+    }
+  }
+  return res.json(memoryInsights);
+});
+
+app.post("/api/insights", requireAppUnlocked, async (req, res) => {
+  const { journal_entry_id, insight_type, period_start, period_end, content, model_name } =
+    req.body || {};
+
+  if (typeof insight_type !== "string" || !VALID_INSIGHT_TYPES.has(insight_type)) {
+    return res.status(400).json({ error: "Tipe insight AI tidak valid." });
+  }
+  if (typeof content !== "string" || !content.trim()) {
+    return res.status(400).json({ error: "Isi insight wajib disertakan." });
+  }
+
+  const pStart =
+    typeof period_start === "string" && isValidDateString(period_start) ? period_start : null;
+  const pEnd =
+    typeof period_end === "string" && isValidDateString(period_end) ? period_end : null;
+  if (pStart && pEnd && pEnd < pStart) {
+    return res.status(400).json({
+      error: "Tanggal akhir periode tidak boleh lebih awal dari tanggal mulai.",
+    });
+  }
+
+  const entryId =
+    journal_entry_id !== null &&
+    journal_entry_id !== undefined &&
+    Number.isInteger(Number(journal_entry_id)) &&
+    Number(journal_entry_id) > 0
+      ? Number(journal_entry_id)
+      : null;
+
+  const cleanContent = content.trim().slice(0, 10000);
+  const cleanModel =
+    typeof model_name === "string" && model_name.trim() ? model_name.trim().slice(0, 80) : null;
+
+  if (pool) {
+    try {
+      const result = await pool.query(
+        `INSERT INTO ai_insights
+         (journal_entry_id, insight_type, period_start, period_end, content, model_name)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         RETURNING id, journal_entry_id, insight_type, period_start, period_end, content, model_name, created_at`,
+        [entryId, insight_type, pStart, pEnd, cleanContent, cleanModel]
+      );
+      const r = result.rows[0];
+      return res.status(201).json({
+        id: Number(r.id),
+        journal_entry_id: r.journal_entry_id !== null ? Number(r.journal_entry_id) : null,
+        insight_type: r.insight_type,
+        period_start: r.period_start ? formatPgDate(r.period_start) : null,
+        period_end: r.period_end ? formatPgDate(r.period_end) : null,
+        content: r.content,
+        model_name: r.model_name,
+        created_at: r.created_at,
+      });
+    } catch (err: any) {
+      console.error("Error saving AI insight:", err);
+      return res.status(500).json({ error: err.message });
+    }
+  }
+
+  const saved = {
+    id: Date.now(),
+    journal_entry_id: entryId,
+    insight_type,
+    period_start: pStart,
+    period_end: pEnd,
+    content: cleanContent,
+    model_name: cleanModel,
+    created_at: new Date().toISOString(),
+  };
+  memoryInsights.unshift(saved);
+  return res.status(201).json(saved);
+});
+
+app.delete("/api/insights/:id", requireAppUnlocked, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: "ID insight tidak valid." });
+  }
+  if (pool) {
+    try {
+      await pool.query(`DELETE FROM ai_insights WHERE id = $1`, [id]);
+      return res.json({ success: true });
+    } catch (err: any) {
+      return res.status(500).json({ error: err.message });
+    }
+  }
+  memoryInsights = memoryInsights.filter((i) => i.id !== id);
+  return res.json({ success: true });
+});
+
+app.get("/api/analytics/mood-patterns", requireAppUnlocked, async (_req, res) => {
+  try {
+    let entries: JournalEntry[] = memoryEntries;
+    if (pool) {
+      const result = await pool.query(
+        `SELECT id, entry_date, journal_content, mood_score, is_pinned, created_at
+         FROM journal_entries
+         ORDER BY entry_date DESC, id DESC`
+      );
+      entries = await hydrateJournalRows(result.rows);
+    }
+    return res.json(computePatternSummaryFromEntries(entries));
+  } catch (err: any) {
+    console.error("Error aggregating mood patterns:", err);
+    return res.status(500).json({ error: "Gagal menganalisis pola suasana hati." });
+  }
+});
+
+// ============================================================================
+// JOURNAL EXPORT BUNDLE (PDF / JSON / CSV)
+// ============================================================================
+
+app.get("/api/export", requireAppUnlocked, async (req, res) => {
+  const startDate =
+    typeof req.query.startDate === "string" && isValidDateString(req.query.startDate)
+      ? req.query.startDate
+      : null;
+  const endDate =
+    typeof req.query.endDate === "string" && isValidDateString(req.query.endDate)
+      ? req.query.endDate
+      : null;
+  const pinnedOnly = req.query.pinnedOnly === "true";
+  const includeContext = req.query.includeContext !== "false";
+  const includeGratitude = req.query.includeGratitude !== "false";
+  const includeMilestones = req.query.includeMilestones === "true";
+  const includeInsights = req.query.includeInsights === "true";
+
+  if (startDate && endDate && endDate < startDate) {
+    return res.status(400).json({
+      error: "Tanggal akhir ekspor tidak boleh lebih awal dari tanggal mulai.",
+    });
+  }
+
+  try {
+    let entries: JournalEntry[] = [];
+    let milestones: any[] = [];
+    let insights: any[] = [];
+
+    if (pool) {
+      const conditions: string[] = [];
+      const params: any[] = [];
+      let pIdx = 1;
+      if (startDate) {
+        conditions.push(`entry_date >= $${pIdx++}`);
+        params.push(startDate);
+      }
+      if (endDate) {
+        conditions.push(`entry_date <= $${pIdx++}`);
+        params.push(endDate);
+      }
+      if (pinnedOnly) {
+        conditions.push(`is_pinned = true`);
+      }
+      const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+      const entriesRes = await pool.query(
+        `SELECT id, entry_date, journal_content, mood_score, is_pinned, created_at
+         FROM journal_entries
+         ${whereClause}
+         ORDER BY entry_date DESC, id DESC`,
+        params
+      );
+      entries = await hydrateJournalRows(entriesRes.rows);
+
+      if (includeMilestones) {
+        const mCond: string[] = [];
+        const mParams: any[] = [];
+        let mpIdx = 1;
+        if (startDate) {
+          mCond.push(`milestone_date >= $${mpIdx++}`);
+          mParams.push(startDate);
+        }
+        if (endDate) {
+          mCond.push(`milestone_date <= $${mpIdx++}`);
+          mParams.push(endDate);
+        }
+        const mWhere = mCond.length > 0 ? `WHERE ${mCond.join(" AND ")}` : "";
+        const mRes = await pool.query(
+          `SELECT id, title, description, milestone_date, category, journal_entry_id, created_at
+           FROM personal_milestones ${mWhere}
+           ORDER BY milestone_date DESC, id DESC`,
+          mParams
+        );
+        milestones = mRes.rows.map((r: any) => ({
+          id: Number(r.id),
+          title: r.title,
+          description: r.description,
+          milestone_date: formatPgDate(r.milestone_date),
+          category: r.category,
+          journal_entry_id: r.journal_entry_id !== null ? Number(r.journal_entry_id) : null,
+          created_at: r.created_at,
+        }));
+      }
+
+      if (includeInsights) {
+        const iRes = await pool.query(
+          `SELECT id, journal_entry_id, insight_type, period_start, period_end, content, model_name, created_at
+           FROM ai_insights
+           ORDER BY created_at DESC, id DESC`
+        );
+        insights = iRes.rows.map((r: any) => ({
+          id: Number(r.id),
+          journal_entry_id: r.journal_entry_id !== null ? Number(r.journal_entry_id) : null,
+          insight_type: r.insight_type,
+          period_start: r.period_start ? formatPgDate(r.period_start) : null,
+          period_end: r.period_end ? formatPgDate(r.period_end) : null,
+          content: r.content,
+          model_name: r.model_name,
+          created_at: r.created_at,
+        }));
+      }
+    } else {
+      entries = memoryEntries.filter((e) => {
+        if (startDate && e.entry_date < startDate) return false;
+        if (endDate && e.entry_date > endDate) return false;
+        if (pinnedOnly && !e.is_pinned) return false;
+        return true;
+      });
+      milestones = includeMilestones ? memoryMilestones : [];
+      insights = includeInsights ? memoryInsights : [];
+    }
+
+    const sanitizedEntries = entries.map((e) => ({
+      ...e,
+      context: includeContext ? e.context || null : undefined,
+      gratitude_items: includeGratitude ? e.gratitude_items || [] : undefined,
+    }));
+
+    return res.json({
+      exported_at: new Date().toISOString(),
+      filters: {
+        startDate,
+        endDate,
+        pinnedOnly,
+        includeContext,
+        includeGratitude,
+        includeMilestones,
+        includeInsights,
+      },
+      entries: sanitizedEntries,
+      milestones,
+      insights,
+    });
+  } catch (err: any) {
+    console.error("Export bundle error:", err);
+    return res.status(500).json({ error: "Gagal menyiapkan paket data ekspor." });
+  }
+});
+
+// ============================================================================
+// AI ROUTES
+// ============================================================================
+
+app.post("/api/ai/analyze-mood", requireAppUnlocked, async (req, res) => {
+  const { mood_text } = req.body || {};
   if (typeof mood_text !== "string" || !mood_text.trim()) {
     return res.status(400).json({ error: "Deskripsi suasana hati wajib diisi." });
   }
@@ -695,9 +2079,8 @@ app.post("/api/ai/analyze-mood", async (req, res) => {
   return res.json(analyzed);
 });
 
-// Gemini AI Curhat Reflection endpoint
-app.post("/api/ai/reflect", async (req, res) => {
-  const { entry_title, journal_content, mood_score, mood_label } = req.body;
+app.post("/api/ai/reflect", requireAppUnlocked, async (req, res) => {
+  const { entry_title, journal_content, mood_score, mood_label } = req.body || {};
   if (typeof journal_content !== "string" || !journal_content.trim()) {
     return res.status(400).json({ error: "Konten jurnal diperlukan untuk refleksi AI." });
   }
@@ -718,17 +2101,17 @@ Pengguna baru saja menulis curhat / jurnal harian dengan perasaan "${moodText}" 
 ---
 ${titlePrefix}"${plainContent}"
 ---
-Berikan tanggapan, validasi perasaan mereka, kata-kata penyemangat yang hangat, dan satu sudut pandang positif atau pertanyaan reflektif yang menenangkan dalam Bahasa Indonesia. Buat nada bahasa yang tulus, natural, tidak menghakimi, dan ringkas (maksimal 3 paragraf pendek).`;
+Berikan tanggapan, validasi perasaan mereka, kata-kata penyemangat yang hangat, dan satu sudut pandang positif atau pertanyaan reflektif yang menenangkan dalam Bahasa Indonesia. Buat nada bahasa yang tulus, natural, tidak menghakimi, dan ringkas (maksimal 3 paragraf pendek). Jangan gunakan diagnosis medis atau psikologis.`;
 
-    const response = await generateTextWithRetry({
+    const { response, modelName } = await generateTextWithRetry({
       contents: prompt,
       config: {
         systemInstruction:
-          "Kamu adalah Teman Curhat AI yang penuh empati, lembut, dan suportif, siap mendengarkan dan memberikan ketenangan batin.",
+          "Kamu adalah Teman Curhat AI yang penuh empati, lembut, dan suportif, siap mendengarkan dan memberikan ketenangan batin tanpa pernah mendiagnosis kondisi medis.",
       },
     });
 
-    return res.json({ reflection: response.text });
+    return res.json({ reflection: response.text, model_name: modelName });
   } catch (err: any) {
     console.error("Gemini API error:", err);
     const formatted = formatGeminiError(err);
@@ -736,14 +2119,14 @@ Berikan tanggapan, validasi perasaan mereka, kata-kata penyemangat yang hangat, 
   }
 });
 
-// Gemini AI Monthly Trend Summary endpoint
-app.post("/api/ai/monthly-summary", async (req, res) => {
-  const { entries } = req.body;
+app.post("/api/ai/monthly-summary", requireAppUnlocked, async (req, res) => {
+  const { entries } = req.body || {};
   if (!Array.isArray(entries) || entries.length === 0) {
     return res.status(400).json({ error: "Minimal diperlukan satu catatan untuk analisis tren." });
   }
 
   try {
+    const dates = entries.map((e: any) => e.entry_date).filter(Boolean).sort();
     const condensed = entries
       .slice(0, 20)
       .map(
@@ -759,17 +2142,22 @@ Buatlah ringkasan reflektif pola emosi pengguna dalam Bahasa Indonesia yang hang
 1. Pola perubahan suasana hati dari waktu ke waktu (apa yang tampak memicu rasa bahagia atau lelah).
 2. Apresiasi atas ketahanan dan refleksi diri pengguna.
 3. Satu saran perawatan diri (self-care) yang realistis untuk bulan berikutnya.
-Gunakan bahasa yang personal, tenang, dan tertata rapi.`;
+Gunakan bahasa yang personal, tenang, dan tertata rapi (bukan diagnosis medis).`;
 
-    const response = await generateTextWithRetry({
+    const { response, modelName } = await generateTextWithRetry({
       contents: prompt,
       config: {
         systemInstruction:
-          "Kamu adalah analis kesejahteraan emosional yang hangat, suportif, dan penuh empati.",
+          "Kamu adalah analis refleksi diri yang hangat, suportif, dan penuh empati (bukan tenaga medis).",
       },
     });
 
-    return res.json({ summary: response.text });
+    return res.json({
+      summary: response.text,
+      model_name: modelName,
+      period_start: dates[0] || null,
+      period_end: dates[dates.length - 1] || null,
+    });
   } catch (err: any) {
     console.error("Gemini API monthly summary error:", err);
     const formatted = formatGeminiError(err);
@@ -777,9 +2165,60 @@ Gunakan bahasa yang personal, tenang, dan tertata rapi.`;
   }
 });
 
-// Gemini AI Audio Transcription endpoint for Voice Curhat
-app.post("/api/ai/transcribe", async (req, res) => {
-  const { audioBase64, mimeType } = req.body;
+app.post("/api/ai/pattern-insight", requireAppUnlocked, async (_req, res) => {
+  try {
+    let entries: JournalEntry[] = memoryEntries;
+    if (pool) {
+      const result = await pool.query(
+        `SELECT id, entry_date, journal_content, mood_score, is_pinned, created_at
+         FROM journal_entries
+         ORDER BY entry_date DESC, id DESC`
+      );
+      entries = await hydrateJournalRows(result.rows);
+    }
+
+    if (entries.length === 0) {
+      return res.status(400).json({ error: "Belum ada catatan untuk dirangkai pola emosinya." });
+    }
+
+    const summary = computePatternSummaryFromEntries(entries);
+    const dates = entries.map((e) => e.entry_date).filter(Boolean).sort();
+
+    const prompt = `Analisis ringkasan data suasana hati dan konteks keseharian pengguna berikut (bukan untuk diagnosis medis, melainkan refleksi kebiasaan sehari-hari):
+- Total catatan: ${summary.total_entries} (dengan konteks harian: ${summary.entries_with_context})
+- Rata-rata suasana hati keseluruhan: ${summary.overall_avg_mood ?? "-"} / 5
+- Perbandingan Tidur: ${JSON.stringify(summary.by_sleep)}
+- Perbandingan Energi: ${JSON.stringify(summary.by_energy)}
+- Perbandingan Stres: ${JSON.stringify(summary.by_stress)}
+- Aktivitas & rata-rata mood: ${JSON.stringify(summary.by_activity)}
+
+Berikan ringkasan pola yang hangat dalam 2–3 paragraf singkat Bahasa Indonesia:
+1. Hubungan positif yang terlihat antara kebiasaan (tidur/energi/stres/aktivitas) dan suasana hati pengguna.
+2. Satu langkah kecil sehari-hari yang lembut untuk menjaga keseimbangan diri.`;
+
+    const { response, modelName } = await generateTextWithRetry({
+      contents: prompt,
+      config: {
+        systemInstruction:
+          "Kamu adalah pendamping refleksi kebiasaan harian yang hangat dan suportif. Jangan memberikan diagnosis medis atau klinis.",
+      },
+    });
+
+    return res.json({
+      content: response.text,
+      model_name: modelName,
+      period_start: dates[0] || null,
+      period_end: dates[dates.length - 1] || null,
+    });
+  } catch (err: any) {
+    console.error("Gemini API pattern insight error:", err);
+    const formatted = formatGeminiError(err);
+    return res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+app.post("/api/ai/transcribe", requireAppUnlocked, async (req, res) => {
+  const { audioBase64, mimeType } = req.body || {};
   if (typeof audioBase64 !== "string" || !audioBase64.trim()) {
     return res.status(400).json({ error: "Data rekaman suara diperlukan." });
   }
@@ -797,7 +2236,7 @@ app.post("/api/ai/transcribe", async (req, res) => {
       },
     };
 
-    const response = await generateTextWithRetry({
+    const { response } = await generateTextWithRetry({
       primaryModel: "gemini-3.5-transcribe",
       fallbackModel: "gemini-3.5-transcribe",
       contents: {
@@ -818,8 +2257,7 @@ app.post("/api/ai/transcribe", async (req, res) => {
   }
 });
 
-// Gemini AI Daily Random Quote endpoint
-app.post("/api/ai/daily-quote", async (req, res) => {
+app.post("/api/ai/daily-quote", requireAppUnlocked, async (req, res) => {
   const { excludeQuote } = req.body || {};
 
   try {
@@ -842,7 +2280,7 @@ Berikan JSON dengan:
 - quote: isi kutipan (1–2 kalimat, maksimal 25 kata, tanpa tanda kutip pembuka/penutup)
 - author: sumber atau label reflektif singkat (misal nama tokoh nyata jika kutipan terkenal yang akurat, atau "Catatan Refleksi Harian" jika orisinal).`;
 
-    const response = await generateTextWithRetry({
+    const { response } = await generateTextWithRetry({
       contents: prompt,
       config: {
         responseMimeType: "application/json",
@@ -881,7 +2319,7 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     app.use(express.static(path.resolve(__dirname, "dist")));
-    app.get("*", (req, res) => {
+    app.get("*", (_req, res) => {
       res.sendFile(path.resolve(__dirname, "dist", "index.html"));
     });
   }

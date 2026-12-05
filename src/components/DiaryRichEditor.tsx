@@ -20,6 +20,7 @@ import {
   isSafeHttpUrl,
   sanitizeDiaryHtml,
 } from "../utils/safeDiaryContent";
+import { apiFetch } from "../utils/apiClient";
 
 interface DiaryRichEditorProps {
   value: string;
@@ -292,7 +293,7 @@ export const DiaryRichEditor: React.FC<DiaryRichEditorProps> = ({
             reader.readAsDataURL(blob);
           });
 
-          const res = await fetch("/api/ai/transcribe", {
+          const res = await apiFetch("/api/ai/transcribe", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({

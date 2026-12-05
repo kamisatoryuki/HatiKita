@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>HatiKita - Buku Harian & Ruang Curhat Pribadi</title>
+    <meta name="description" content="Buku harian pribadi digital untuk menulis curhat harian, melacak suasana hati dari bulan ke bulan, dan refleksi AI." />
+    <meta property="og:title" content="HatiKita - Buku Harian & Ruang Curhat Pribadi" />
+    <meta property="og:description" content="Buku harian pribadi digital untuk menulis curhat harian, melacak suasana hati dari bulan ke bulan, dan refleksi AI." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400;0,9..144,600;1,9..144,400&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var pref = localStorage.getItem("hatikita_theme_preference_v1") || "auto";
+          var hour = new Date().getHours();
+          var isNight = hour >= 19 || hour < 6;
+          var sysDark =
+            window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+          var isDark = pref === "dark" || (pref === "auto" && (isNight || sysDark));
+          if (isDark) {
+            document.documentElement.classList.add("dark");
+            document.documentElement.style.colorScheme = "dark";
+          }
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body class="bg-[#EDE7DC] dark:bg-[#141215] text-[#24201C] dark:text-[#EFE9DF] antialiased transition-colors duration-200 selection:bg-[#1D3557]/15 dark:selection:bg-[#8FB3E8]/25 selection:text-[#1D3557] dark:selection:text-[#EFE9DF]">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

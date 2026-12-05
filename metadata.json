@@ -1,0 +1,6 @@
+{
+  "name": "HatiKita - Ruang Curhat & Jurnal Harian",
+  "description": "Aplikasi tempat curhat pribadi dengan jurnal harian, mood tracker, refleksi AI, dan integrasi database Neon DB.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,62 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  body {
+    font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+
+  .font-serif-diary {
+    font-family: "Fraunces", Georgia, serif;
+  }
+
+  .font-mono {
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  }
+}
+
+.diary-ruled-paper {
+  background-color: #FCFBF7;
+  background-image: repeating-linear-gradient(
+    to bottom,
+    transparent,
+    transparent 31px,
+    #EAE3D5 31px,
+    #EAE3D5 32px
+  );
+  line-height: 32px;
+  background-attachment: local;
+}
+
+.dark .diary-ruled-paper {
+  background-color: #1C191E;
+  background-image: repeating-linear-gradient(
+    to bottom,
+    transparent,
+    transparent 31px,
+    #2D2732 31px,
+    #2D2732 32px
+  );
+}
+
+.diary-book-spine {
+  background: linear-gradient(
+    to right,
+    rgba(92, 75, 56, 0.08) 0%,
+    rgba(92, 75, 56, 0.02) 35%,
+    rgba(92, 75, 56, 0) 50%,
+    rgba(92, 75, 56, 0.03) 65%,
+    rgba(92, 75, 56, 0.09) 100%
+  );
+}
+
+.dark .diary-book-spine {
+  background: linear-gradient(
+    to right,
+    rgba(0, 0, 0, 0.42) 0%,
+    rgba(0, 0, 0, 0.14) 35%,
+    rgba(255, 255, 255, 0.02) 50%,
+    rgba(0, 0, 0, 0.16) 65%,
+    rgba(0, 0, 0, 0.46) 100%
+  );
+}
